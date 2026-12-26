@@ -78,6 +78,10 @@ struct Cli {
     #[arg(long, default_value_t = false)]
     compact_stdin: bool,
 
+    /// Run sub-millisecond JSON stdin/stdout RPC for /plan, /learn, and tool gating
+    #[arg(long, default_value_t = false)]
+    harness_rpc: bool,
+
     /// Compaction knob 1: auto-compact enabled
     #[arg(long, default_value_t = true)]
     auto_compact: bool,
@@ -241,9 +245,12 @@ impl AppState {
 async fn main() -> Result<()> {
     let cli = Cli::parse();
 
-    // Fast-path mode for LM Studio Desktop UI plugin bridge (zero TUI / zero MCP boot!)
+    // Fast-path modes for LM Studio Desktop UI plugin bridge (zero TUI / zero MCP boot!)
     if cli.compact_stdin {
         return bridge::run_compact_stdin_bridge().await;
+    }
+    if cli.harness_rpc {
+        return bridge::run_harness_rpc_bridge();
     }
 
     let cwd = std::env::current_dir()?;

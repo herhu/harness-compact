@@ -2,6 +2,13 @@ use anyhow::Result;
 use chrono::Local;
 use serde::{Deserialize, Serialize};
 use silicon_core::contracts::{CompactConfig, TokenBudget, estimate_messages_tokens};
+use silicon_core::harness_state::{
+    PendingLearnProposal, PlanStatus, add_rule, approve_active_plan, clear_active_plan,
+    clear_all_rules, clear_pending_proposal, compose_frozen_prefix_messages, default_data_dir,
+    filter_read_only_tool_names, format_tool_result_for_ui, list_learned_skills, load_active_plan,
+    load_pending_proposal, load_rules, remove_rule_by_index, save_active_plan, save_learned_skill,
+    save_pending_proposal,
+};
 use silicon_core::kv::normalize_for_kv;
 use silicon_core::llm::LlmClient;
 use silicon_core::lms_import::export_lms_rescued_conversation;
@@ -42,6 +49,9 @@ pub struct PluginCompactRequest {
     /// Optional summary already generated natively via LM Studio SDK (avoids HTTP auth inside plugins).
     #[serde(default)]
     pub prebuilt_summary: Option<String>,
+    /// When true, injects `~/.harness-compact/memory/rules.md` + active `/plan` into Frozen Prefix before compacting.
+    #[serde(default)]
+    pub apply_harness_prefix: bool,
 }
 
 fn default_true() -> bool {
@@ -77,7 +87,12 @@ pub async fn run_compact_stdin_bridge() -> Result<()> {
     std::io::stdin().read_to_string(&mut raw)?;
     let req: PluginCompactRequest = serde_json::from_str(&raw)?;
 
-    let normalized = normalize_for_kv(&req.messages);
+    let raw_msgs = if req.apply_harness_prefix {
+        compose_frozen_prefix_messages(&default_data_dir(), &req.messages)
+    } else {
+        req.messages.clone()
+    };
+    let normalized = normalize_for_kv(&raw_msgs);
     let tokens_before = estimate_messages_tokens(&normalized);
     let cfg = CompactConfig::validated(req.auto_compact, req.trigger_percent, req.keep_recent_tokens);
     let budget = TokenBudget::auto_from_context(req.context_length.max(4_096), 0, cfg)
@@ -216,5 +231,136 @@ pub async fn run_compact_stdin_bridge() -> Result<()> {
         rescued_conversation_path,
     };
     println!("{}", serde_json::to_string(&resp)?);
+    Ok(())
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum HarnessRpcRequest {
+    PlanLoad,
+    PlanSave {
+        goal: String,
+        markdown: String,
+        status: PlanStatus,
+    },
+    PlanApprove,
+    PlanClear,
+    GateTools {
+        tool_names: Vec<String>,
+    },
+    LearnList,
+    LearnAddRule {
+        rule: String,
+    },
+    LearnRemoveRule {
+        index: usize,
+    },
+    LearnClearRules,
+    LearnSaveProposal {
+        proposal: PendingLearnProposal,
+    },
+    LearnCommitProposal,
+    FormatToolResult {
+        raw: String,
+    },
+}
+
+/// Sub-millisecond Rust JSON-RPC bridge for `/plan`, `/learn`, tool gating, and UI formatting.
+/// Keeps a single Rattle-contract source of truth in `~/.harness-compact/` shared by TUI & LM Studio UI.
+pub fn run_harness_rpc_bridge() -> Result<()> {
+    let mut raw = String::new();
+    std::io::stdin().read_to_string(&mut raw)?;
+    let req: HarnessRpcRequest = serde_json::from_str(&raw)?;
+    let data_dir = default_data_dir();
+
+    let val = match req {
+        HarnessRpcRequest::PlanLoad => serde_json::json!({
+            "plan": load_active_plan(&data_dir),
+        }),
+        HarnessRpcRequest::PlanSave {
+            goal,
+            markdown,
+            status,
+        } => {
+            let rec = save_active_plan(&data_dir, &goal, &markdown, status)?;
+            serde_json::json!({ "plan": rec })
+        }
+        HarnessRpcRequest::PlanApprove => serde_json::json!({
+            "plan": approve_active_plan(&data_dir),
+        }),
+        HarnessRpcRequest::PlanClear => serde_json::json!({
+            "cleared": clear_active_plan(&data_dir),
+        }),
+        HarnessRpcRequest::GateTools { tool_names } => {
+            let (allowed, blocked) = filter_read_only_tool_names(&tool_names);
+            serde_json::json!({ "allowed": allowed, "blocked": blocked })
+        }
+        HarnessRpcRequest::LearnList => {
+            let rules = load_rules(&data_dir);
+            let skills = list_learned_skills(&data_dir);
+            let pending = load_pending_proposal(&data_dir);
+            serde_json::json!({
+                "rules": rules,
+                "skills": skills,
+                "pending": pending,
+                "rulesFile": data_dir.join("memory").join("rules.md").display().to_string(),
+                "skillsDir": data_dir.join("memory").join("skills").display().to_string(),
+            })
+        }
+        HarnessRpcRequest::LearnAddRule { rule } => {
+            let (added, total, file_path) = add_rule(&data_dir, &rule)?;
+            serde_json::json!({
+                "added": added,
+                "total": total,
+                "filePath": file_path.display().to_string(),
+            })
+        }
+        HarnessRpcRequest::LearnRemoveRule { index } => {
+            let (removed, remaining) = remove_rule_by_index(&data_dir, index);
+            serde_json::json!({ "removed": removed, "remaining": remaining })
+        }
+        HarnessRpcRequest::LearnClearRules => {
+            let cleared = clear_all_rules(&data_dir);
+            clear_pending_proposal(&data_dir);
+            serde_json::json!({ "cleared": cleared })
+        }
+        HarnessRpcRequest::LearnSaveProposal { proposal } => {
+            save_pending_proposal(&data_dir, &proposal)?;
+            serde_json::json!({ "saved": true })
+        }
+        HarnessRpcRequest::LearnCommitProposal => {
+            let Some(pending) = load_pending_proposal(&data_dir) else {
+                println!(
+                    "{}",
+                    serde_json::json!({ "committed": false, "addedRules": 0, "savedSkills": [] })
+                );
+                return Ok(());
+            };
+            let mut added_rules = 0usize;
+            for r in &pending.rules {
+                if add_rule(&data_dir, r)?.0 {
+                    added_rules += 1;
+                }
+            }
+            let mut saved_skills = Vec::new();
+            for s in &pending.skills {
+                let p = save_learned_skill(&data_dir, &s.name, &s.description, &s.body)?;
+                saved_skills.push(p.display().to_string());
+            }
+            clear_pending_proposal(&data_dir);
+            serde_json::json!({
+                "committed": true,
+                "addedRules": added_rules,
+                "totalRules": load_rules(&data_dir).len(),
+                "savedSkills": saved_skills,
+                "rulesFile": data_dir.join("memory").join("rules.md").display().to_string(),
+            })
+        }
+        HarnessRpcRequest::FormatToolResult { raw } => serde_json::json!({
+            "formatted": format_tool_result_for_ui(&raw),
+        }),
+    };
+
+    println!("{}", serde_json::to_string(&val)?);
     Ok(())
 }
