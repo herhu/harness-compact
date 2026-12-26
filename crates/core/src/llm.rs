@@ -9,6 +9,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
+use tokio::sync::mpsc::UnboundedSender;
+
+#[derive(Debug, Clone)]
+pub enum StreamDelta {
+    Content(String),
+    Reasoning(String),
+}
 
 #[derive(Debug, Clone)]
 pub struct LlmClient {
@@ -91,6 +98,15 @@ impl LlmClient {
     /// Streams `/v1/chat/completions` over SSE, measuring exact TTFT (ms),
     /// stripping thinking spans cleanly, and applying Pi's truncation-poisoning guard.
     pub async fn stream_chat(&self, req: CompletionRequest<'_>) -> Result<CompletionOutput> {
+        self.stream_chat_with_deltas(req, None).await
+    }
+
+    /// Streams `/v1/chat/completions` and forwards live token deltas to `delta_tx` as they arrive.
+    pub async fn stream_chat_with_deltas(
+        &self,
+        req: CompletionRequest<'_>,
+        delta_tx: Option<UnboundedSender<StreamDelta>>,
+    ) -> Result<CompletionOutput> {
         let url = format!("{}/chat/completions", self.base_url);
         let mut wire_messages: Vec<Value> = req
             .messages
@@ -259,12 +275,22 @@ impl LlmClient {
                             if !c.is_empty() && ttft_ms.is_none() {
                                 ttft_ms = Some(t0.elapsed().as_secs_f64() * 1000.0);
                             }
+                            if !c.is_empty()
+                                && let Some(tx) = &delta_tx
+                            {
+                                let _ = tx.send(StreamDelta::Content(c.to_string()));
+                            }
                             content_acc.push_str(c);
                         }
                         for rkey in ["reasoning_content", "reasoning"] {
                             if let Some(r) = delta.get(rkey).and_then(Value::as_str) {
                                 if !r.is_empty() && ttft_ms.is_none() {
                                     ttft_ms = Some(t0.elapsed().as_secs_f64() * 1000.0);
+                                }
+                                if !r.is_empty()
+                                    && let Some(tx) = &delta_tx
+                                {
+                                    let _ = tx.send(StreamDelta::Reasoning(r.to_string()));
                                 }
                                 reasoning_acc.push_str(r);
                             }

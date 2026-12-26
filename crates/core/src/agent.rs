@@ -2,7 +2,7 @@ use crate::contracts::{
     BoundedPrompt, CompactConfig, FrozenPrefix, TokenBudget, estimate_messages_tokens,
 };
 use crate::kv::{KvAuditEvent, KvPrefixAuditor, normalize_for_kv};
-use crate::llm::{CompletionRequest, LlmClient};
+use crate::llm::{CompletionRequest, LlmClient, StreamDelta};
 use crate::memory::{CompactionParams, CompactionReport, LineageStore, StrategyKind, run_compaction};
 use crate::safety::DoomLoopGuard;
 use crate::session::SessionTree;
@@ -12,17 +12,32 @@ use crate::types::{Message, ModelProfile, NoThinkStrategy, Role, ToolSpec};
 use anyhow::Result;
 use chrono::Local;
 use serde_json::Value;
+use std::collections::HashSet;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use tokio::sync::mpsc::UnboundedSender;
+use std::sync::Arc;
+use tokio::sync::{mpsc::UnboundedSender, oneshot};
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApprovalDecision {
+    AllowOnce,
+    AllowToolSession,
+    Deny,
+}
+
+#[derive(Debug)]
 pub enum AgentEvent {
     Status(String),
+    AssistantDelta(String),
     AssistantChunk(String),
     ToolStart { name: String, args_preview: String },
     ToolDone { name: String, result_preview: String, is_err: bool },
+    ApprovalNeeded {
+        tool_name: String,
+        args_preview: String,
+        responder: oneshot::Sender<ApprovalDecision>,
+    },
     KvAudit(KvAuditEvent),
     Compacted(CompactionReport),
     Warning(String),
@@ -53,7 +68,10 @@ pub struct AgentRuntime {
     pub frozen_prefix: FrozenPrefix,
     pub tools: Vec<ToolSpec>,
     pub last_summary: Option<String>,
-    pub mcp_bridge: Option<Box<dyn ExternalToolBridge>>,
+    pub mcp_bridge: Option<Arc<dyn ExternalToolBridge>>,
+    pub session_allowed_tools: HashSet<String>,
+    /// When true, `DEFAULT` mode pauses via `AgentEvent::ApprovalNeeded` before mutating tools.
+    pub interactive_approvals: bool,
 }
 
 impl AgentRuntime {
@@ -64,7 +82,7 @@ impl AgentRuntime {
         cwd: PathBuf,
         session: SessionTree,
         lineage: LineageStore,
-        mcp_bridge: Option<Box<dyn ExternalToolBridge>>,
+        mcp_bridge: Option<Arc<dyn ExternalToolBridge>>,
     ) -> Self {
         let skills = SkillRegistry::discover(&cwd);
         let mut tools = core_tool_specs();
@@ -91,6 +109,8 @@ impl AgentRuntime {
             tools,
             last_summary: None,
             mcp_bridge,
+            session_allowed_tools: HashSet::new(),
+            interactive_approvals: true,
         }
     }
 
@@ -215,21 +235,50 @@ impl AgentRuntime {
                 audit.prefix_hit_ratio * 100.0
             )));
 
-            // Execute inference (with Reactive Overflow Rescue on ContextTooLong!)
+            // Execute inference with live word-by-word delta forwarding + Reactive Overflow Rescue!
             let req_msgs = sealed.into_messages();
-            let out = match self
+            let (dtx, mut drx) = tokio::sync::mpsc::unbounded_channel::<StreamDelta>();
+            let tx_fwd = tx.clone();
+            let fwd_task = tokio::spawn(async move {
+                let mut inside_think = false;
+                while let Some(d) = drx.recv().await {
+                    match d {
+                        StreamDelta::Content(chunk) => {
+                            if chunk.contains("<think>") {
+                                inside_think = true;
+                            }
+                            if !inside_think {
+                                let _ = tx_fwd.send(AgentEvent::AssistantDelta(chunk.clone()));
+                            }
+                            if chunk.contains("</think>") {
+                                inside_think = false;
+                            }
+                        }
+                        StreamDelta::Reasoning(_) => {
+                            let _ = tx_fwd.send(AgentEvent::Status("Model reasoning...".into()));
+                        }
+                    }
+                }
+            });
+
+            let stream_res = self
                 .client
-                .stream_chat(CompletionRequest {
-                    model: &self.profile.model_id,
-                    messages: &req_msgs,
-                    tools: &self.tools,
-                    max_tokens: Some(budget.reserved_output()),
-                    temperature: Some(0.2),
-                    no_think: NoThinkStrategy::None, // Let main turn reason normally; auxiliary uses safe_no_think
-                    tool_choice: Some("auto"),
-                })
-                .await
-            {
+                .stream_chat_with_deltas(
+                    CompletionRequest {
+                        model: &self.profile.model_id,
+                        messages: &req_msgs,
+                        tools: &self.tools,
+                        max_tokens: Some(budget.reserved_output()),
+                        temperature: Some(0.2),
+                        no_think: NoThinkStrategy::None,
+                        tool_choice: Some("auto"),
+                    },
+                    Some(dtx),
+                )
+                .await;
+            let _ = fwd_task.await;
+
+            let out = match stream_res {
                 Ok(o) => o,
                 Err(e) => {
                     let es = e.to_string().to_lowercase();
@@ -286,6 +335,39 @@ impl AgentRuntime {
                 }
 
                 let preview: String = tc.arguments.chars().take(100).collect();
+
+                // Interactive [y/a/n] approval gate for DEFAULT mode on mutating tools
+                if self.interactive_approvals
+                    && self.mode == ApprovalMode::Default
+                    && ApprovalMode::is_mutating_tool(&tc.name)
+                    && !self.session_allowed_tools.contains(&tc.name)
+                {
+                    let (rtx, rrx) = oneshot::channel();
+                    let _ = tx.send(AgentEvent::ApprovalNeeded {
+                        tool_name: tc.name.clone(),
+                        args_preview: preview.clone(),
+                        responder: rtx,
+                    });
+                    let decision = rrx.await.unwrap_or(ApprovalDecision::Deny);
+                    match decision {
+                        ApprovalDecision::AllowOnce => {}
+                        ApprovalDecision::AllowToolSession => {
+                            self.session_allowed_tools.insert(tc.name.clone());
+                        }
+                        ApprovalDecision::Deny => {
+                            let denied = format!("User denied execution of tool '{}'.", tc.name);
+                            let _ = tx.send(AgentEvent::ToolDone {
+                                name: tc.name.clone(),
+                                result_preview: denied.clone(),
+                                is_err: true,
+                            });
+                            self.session
+                                .append(Message::tool(tc.id, tc.name, denied), None)?;
+                            continue;
+                        }
+                    }
+                }
+
                 let _ = tx.send(AgentEvent::ToolStart {
                     name: tc.name.clone(),
                     args_preview: preview,

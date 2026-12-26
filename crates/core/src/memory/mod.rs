@@ -71,6 +71,12 @@ impl LineageStore {
                 content_rowid='id',
                 tokenize='unicode61'
             );
+            CREATE TABLE IF NOT EXISTS epochs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                level INTEGER NOT NULL,
+                summary TEXT NOT NULL,
+                created_at INTEGER NOT NULL
+            );
             CREATE TRIGGER IF NOT EXISTS segments_ai AFTER INSERT ON segments BEGIN
                 INSERT INTO segments_fts(rowid, content) VALUES (new.id, new.content);
             END;",
@@ -95,6 +101,48 @@ impl LineageStore {
             last_id = Some(conn.last_insert_rowid());
         }
         Ok(last_id)
+    }
+
+    pub fn record_epoch(&self, level: i64, summary: &str) -> Result<i64> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("lineage mutex poisoned"))?;
+        let now = chrono::Utc::now().timestamp();
+        conn.execute(
+            "INSERT INTO epochs(level, summary, created_at) VALUES (?1, ?2, ?3)",
+            params![level, summary, now],
+        )?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    pub fn l1_epochs(&self) -> Result<Vec<(i64, String)>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("lineage mutex poisoned"))?;
+        let mut stmt =
+            conn.prepare("SELECT id, summary FROM epochs WHERE level = 1 ORDER BY id ASC")?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn collapse_l1_into_l2(&self, l1_ids: &[i64], merged_summary: &str) -> Result<()> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("lineage mutex poisoned"))?;
+        let now = chrono::Utc::now().timestamp();
+        conn.execute(
+            "INSERT INTO epochs(level, summary, created_at) VALUES (2, ?1, ?2)",
+            params![merged_summary, now],
+        )?;
+        for id in l1_ids {
+            conn.execute("DELETE FROM epochs WHERE id = ?1", params![id])?;
+        }
+        Ok(())
     }
 
     pub fn search(&self, query: &str, limit: usize) -> Result<Vec<LineageHit>> {
@@ -259,6 +307,54 @@ fn render_transcript_for_summary(msgs: &[Message], max_chars: usize) -> String {
     out
 }
 
+/// Cache-friendly **Summarize-by-Append** (inspired by `opencode-cache-compact`):
+/// Appends the compaction request directly onto the END of the already-cached conversation
+/// so `llama.cpp` / MLX hits ~99% KV cache (2–4s instead of 48–136s cold prefill!).
+/// Automatically falls back to standalone `llm_anchored_summary` if the appended prompt
+/// would exceed `budget.usable_message_limit()`.
+async fn llm_summarize_by_append(
+    client: &LlmClient,
+    model: &str,
+    no_think: NoThinkStrategy,
+    full_cached_history: &[Message],
+    budget: TokenBudget,
+    previous_summary: Option<&str>,
+    middle: &[Message],
+) -> Result<String> {
+    let append_instruction = "\
+[COMPACTION REQUEST — DO NOT CALL TOOLS]
+Produce ONE concise technical handoff summarizing everything we have accomplished so far so we can reset the context window cleanly.
+Preserve ALL exact file paths, URLs, SHA-256 hashes, ports, commands, numbers, and negative constraints (things we MUST NOT do).
+Use these exact Markdown sections:
+## Objective
+## Constraints & Rules
+## Verified Facts & Artifacts
+## Work State & Next Move";
+
+    let mut appended = full_cached_history.to_vec();
+    appended.push(Message::user(append_instruction));
+
+    if estimate_messages_tokens(&appended) <= budget.usable_message_limit()
+        && let Ok(out) = client
+            .stream_chat(CompletionRequest {
+                model,
+                messages: &appended,
+                tools: &[],
+                max_tokens: Some(1_000),
+                temperature: Some(0.1),
+                no_think,
+                tool_choice: None,
+            })
+            .await
+        && !out.content.trim().is_empty()
+    {
+        return Ok(out.content);
+    }
+
+    // Fallback when conversation is already past 100% context limit: standalone summary over middle.
+    llm_anchored_summary(client, model, no_think, previous_summary, middle).await
+}
+
 async fn llm_anchored_summary(
     client: &LlmClient,
     model: &str,
@@ -411,14 +507,37 @@ pub async fn run_compaction(
                 let _ = store.archive_messages(None, &middle);
             }
             let goals = extract_user_goal_envelope(&middle);
-            let sum_res =
-                llm_anchored_summary(client, model, no_think, previous_summary, &middle).await;
+            let sum_res = llm_summarize_by_append(
+                client,
+                model,
+                no_think,
+                messages,
+                budget,
+                previous_summary,
+                &middle,
+            )
+            .await;
             llm_calls += 1;
             let mut out = Vec::new();
             if let Some(s) = sys {
                 out.push(s);
             }
             if let Ok(sum) = sum_res {
+                if let Some(store) = lineage {
+                    let _ = store.record_epoch(1, &sum);
+                    // LSM-style epoch rollup: when >= 4 L1 summaries accumulate, roll into L2.
+                    if let Ok(l1s) = store.l1_epochs()
+                        && l1s.len() >= 4
+                    {
+                        let ids: Vec<i64> = l1s.iter().map(|(id, _)| *id).collect();
+                        let combined: String = l1s
+                            .iter()
+                            .map(|(_, s)| s.as_str())
+                            .collect::<Vec<_>>()
+                            .join("\n---\n");
+                        let _ = store.collapse_l1_into_l2(&ids, &combined);
+                    }
+                }
                 summary_preview = sum.clone();
                 out.push(Message::assistant(format!(
                     "<lineage-handoff archived_messages=\"{}\">\n{goals}{sum}\n\
@@ -437,20 +556,31 @@ pub async fn run_compaction(
                 summary_preview = "[Tier-1 soft prune sufficient — 0 LLM calls]".to_string();
                 pruned
             } else {
-                // Tier 2: Archive to FTS5 if present + Anchored Incremental Summary over pruned middle.
+                // Tier 2: Archive to FTS5 + KV-preserving Summarize-by-Append over pruned history.
                 let (sys, middle, tail) = partition_history(&pruned, cfg.keep_recent_tokens);
                 if let Some(store) = lineage {
                     let _ = store.archive_messages(None, messages);
                 }
                 let goals = extract_user_goal_envelope(&middle);
-                let sum_res =
-                    llm_anchored_summary(client, model, no_think, previous_summary, &middle).await;
+                let sum_res = llm_summarize_by_append(
+                    client,
+                    model,
+                    no_think,
+                    &pruned,
+                    budget,
+                    previous_summary,
+                    &middle,
+                )
+                .await;
                 llm_calls += 1;
                 let mut out = Vec::new();
                 if let Some(s) = sys {
                     out.push(s);
                 }
                 if let Ok(sum) = sum_res {
+                    if let Some(store) = lineage {
+                        let _ = store.record_epoch(1, &sum);
+                    }
                     summary_preview = sum.clone();
                     out.push(Message::assistant(format!(
                         "<compacted-state tier=\"2\">\n{goals}{sum}\n</compacted-state>"

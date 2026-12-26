@@ -1,3 +1,6 @@
+pub mod pool;
+
+use crate::pool::PersistentMcpPool;
 use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
@@ -515,10 +518,12 @@ pub async fn call_stdio_tool(
         .map_err(|_| anyhow::anyhow!("MCP tool call timed out after {}s", timeout.as_secs()))?
 }
 
-/// Live Phase-1 `Bm25Bridge3` Gateway backed by `~/.lmstudio/mcp.json` + SQLite FTS5.
+/// Live Phase-1 `Bm25Bridge3` Gateway backed by `~/.lmstudio/mcp.json` + SQLite FTS5
+/// + Persistent Stateful MCP Process Pool (keeps `radare2`/`rea` open across calls).
 pub struct LiveMcpGateway {
     servers: BTreeMap<String, McpServerConfig>,
     index: Mutex<ToolCatalogIndex>,
+    pool: PersistentMcpPool,
     pub summary: DiscoverySummary,
 }
 
@@ -530,8 +535,13 @@ impl LiveMcpGateway {
         Ok(Self {
             servers: cfg.mcp_servers,
             index: Mutex::new(index),
+            pool: PersistentMcpPool::new(),
             summary,
         })
+    }
+
+    pub async fn shutdown(&self) {
+        self.pool.shutdown_all().await;
     }
 }
 
@@ -597,9 +607,10 @@ impl ExternalToolBridge for LiveMcpGateway {
                         .get(&server)
                         .with_context(|| format!("Missing server config for '{server}'"))?;
                     let coerced = coerce_arguments(&raw_tool_args, &schema);
-                    let raw_out =
-                        call_stdio_tool(&server, scfg, &orig, coerced, Duration::from_secs(45))
-                            .await?;
+                    let raw_out = self
+                        .pool
+                        .call(&server, scfg, &orig, coerced, Duration::from_secs(45))
+                        .await?;
                     let capped: String = raw_out.chars().take(12_000).collect();
                     Ok(wrap_untrusted_tool_result(tn, &capped))
                 }

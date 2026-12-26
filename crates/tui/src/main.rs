@@ -1,3 +1,7 @@
+mod acp;
+mod bridge;
+mod serve;
+
 use anyhow::{Context, Result};
 use clap::Parser;
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
@@ -11,9 +15,12 @@ use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, Paragraph, Wrap};
-use silicon_core::agent::{AgentEvent, AgentRuntime, ExternalToolBridge};
+use silicon_core::agent::{AgentEvent, AgentRuntime, ApprovalDecision, ExternalToolBridge};
 use silicon_core::contracts::{CompactConfig, estimate_messages_tokens};
 use silicon_core::llm::LlmClient;
+use silicon_core::lms_import::{
+    export_lms_rescued_conversation, export_session_markdown, load_lms_conversation_file,
+};
 use silicon_core::memory::LineageStore;
 use silicon_core::session::SessionTree;
 use silicon_core::silicon::{capture_silicon_snapshot, enforce_resident_model, read_swap_stats};
@@ -24,7 +31,7 @@ use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::{Mutex, mpsc, oneshot};
 
 #[derive(Parser)]
 #[command(
@@ -55,6 +62,22 @@ struct Cli {
     #[arg(long, default_value = "results/model-profiles.json")]
     profile_json: PathBuf,
 
+    /// Import and rescue a stuck LM Studio `.conversation.json` file immediately
+    #[arg(long)]
+    import_lms: Option<PathBuf>,
+
+    /// Run as an Agent Client Protocol (ACP) stdio JSON-RPC server
+    #[arg(long, default_value_t = false)]
+    acp: bool,
+
+    /// Run as an OpenAI-compatible HTTP gateway (e.g. `127.0.0.1:8787`)
+    #[arg(long)]
+    serve: Option<String>,
+
+    /// Run one-shot JSON stdin/stdout compaction bridge (used by LM Studio UI plugin)
+    #[arg(long, default_value_t = false)]
+    compact_stdin: bool,
+
     /// Compaction knob 1: auto-compact enabled
     #[arg(long, default_value_t = true)]
     auto_compact: bool,
@@ -76,7 +99,15 @@ struct SlashSpec {
 const SLASH_COMMANDS: &[SlashSpec] = &[
     SlashSpec {
         cmd: "/compact",
-        desc: "Compact context now (add --deep for Tier-2 LineageFts summary)",
+        desc: "Compact context now (add --deep for KV-cached Summarize-by-Append)",
+    },
+    SlashSpec {
+        cmd: "/rescue",
+        desc: "Export a clean ~5% context-ring .conversation.json to LM Studio",
+    },
+    SlashSpec {
+        cmd: "/export",
+        desc: "Export active branch to Obsidian Markdown: /export [file.md]",
     },
     SlashSpec {
         cmd: "/status",
@@ -131,8 +162,15 @@ struct DisplayEntry {
     text: String,
 }
 
+struct PendingApproval {
+    tool_name: String,
+    args_preview: String,
+    responder: oneshot::Sender<ApprovalDecision>,
+}
+
 struct AppState {
     entries: Vec<DisplayEntry>,
+    streaming_idx: Option<usize>,
     input: String,
     scroll: u16,
     busy: bool,
@@ -144,17 +182,47 @@ struct AppState {
     mode: ApprovalMode,
     mcp_summary: Option<DiscoverySummary>,
     slash_selected: usize,
+    pending_approval: Option<PendingApproval>,
     should_quit: bool,
 }
 
 impl AppState {
     fn push(&mut self, tag: impl Into<String>, color: Color, text: impl Into<String>) {
+        self.streaming_idx = None;
         self.entries.push(DisplayEntry {
             tag: tag.into(),
             color,
             text: text.into(),
         });
         self.scroll = u16::MAX;
+    }
+
+    fn append_stream_delta(&mut self, delta: &str) {
+        if let Some(idx) = self.streaming_idx
+            && let Some(entry) = self.entries.get_mut(idx)
+        {
+            entry.text.push_str(delta);
+            self.scroll = u16::MAX;
+            return;
+        }
+        self.entries.push(DisplayEntry {
+            tag: "ASSISTANT".into(),
+            color: Color::Green,
+            text: delta.to_string(),
+        });
+        self.streaming_idx = Some(self.entries.len() - 1);
+        self.scroll = u16::MAX;
+    }
+
+    fn finalize_stream(&mut self, clean_text: String) {
+        if let Some(idx) = self.streaming_idx.take()
+            && let Some(entry) = self.entries.get_mut(idx)
+        {
+            entry.text = clean_text;
+            self.scroll = u16::MAX;
+            return;
+        }
+        self.push("ASSISTANT", Color::Green, clean_text);
     }
 
     fn matching_slash_commands(&self) -> Vec<&'static SlashSpec> {
@@ -172,9 +240,13 @@ impl AppState {
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
-    let cwd = std::env::current_dir()?;
 
-    // 1. Hardware Telemetry & Zero-Swap Residency Check
+    // Fast-path mode for LM Studio Desktop UI plugin bridge (zero TUI / zero MCP boot!)
+    if cli.compact_stdin {
+        return bridge::run_compact_stdin_bridge().await;
+    }
+
+    let cwd = std::env::current_dir()?;
     let silicon = capture_silicon_snapshot();
     let client = LlmClient::with_api_key(&cli.base_url, cli.api_key.clone())?;
     let models = client
@@ -203,7 +275,6 @@ async fn main() -> Result<()> {
         .and_then(|m| m.context_length)
         .unwrap_or(32_768);
 
-    // 2. Load empirically discovered ModelProfile (or safe default)
     let profile = std::fs::read_to_string(&cli.profile_json)
         .ok()
         .and_then(|s| serde_json::from_str::<ModelProfile>(&s).ok())
@@ -218,21 +289,23 @@ async fn main() -> Result<()> {
             notes: Vec::new(),
         });
 
-    // 3. Discover ~/.lmstudio/mcp.json into Bm25Bridge3 Gateway
     let mut mcp_summary = None;
-    let mcp_bridge: Option<Box<dyn ExternalToolBridge>> = if !cli.no_mcp && cli.mcp_json.exists() {
-        match LiveMcpGateway::from_mcp_json(&cli.mcp_json, Duration::from_secs(5)).await {
-            Ok(gw) => {
-                mcp_summary = Some(gw.summary.clone());
-                Some(Box::new(gw))
+    let mcp_gateway_handle: Option<Arc<LiveMcpGateway>> =
+        if !cli.no_mcp && cli.mcp_json.exists() {
+            match LiveMcpGateway::from_mcp_json(&cli.mcp_json, Duration::from_secs(5)).await {
+                Ok(gw) => {
+                    mcp_summary = Some(gw.summary.clone());
+                    Some(Arc::new(gw))
+                }
+                Err(_) => None,
             }
-            Err(_) => None,
-        }
-    } else {
-        None
-    };
+        } else {
+            None
+        };
+    let mcp_bridge: Option<Arc<dyn ExternalToolBridge>> = mcp_gateway_handle
+        .as_ref()
+        .map(|g| Arc::clone(g) as Arc<dyn ExternalToolBridge>);
 
-    // 4. Open persistent Session Tree + SQLite FTS5 Lineage Store
     let data_dir = std::env::var("HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|_| cwd.clone())
@@ -245,7 +318,7 @@ async fn main() -> Result<()> {
     let compact_cfg =
         CompactConfig::validated(cli.auto_compact, cli.trigger_percent, cli.keep_recent_tokens);
 
-    let runtime = AgentRuntime::new(
+    let mut runtime = AgentRuntime::new(
         client,
         profile.clone(),
         compact_cfg,
@@ -254,23 +327,64 @@ async fn main() -> Result<()> {
         lineage,
         mcp_bridge,
     );
+
+    // Optional: Rescue & import a stuck LM Studio `.conversation.json` file!
+    let mut import_banner: Option<String> = None;
+    if let Some(lms_path) = &cli.import_lms {
+        let imported = load_lms_conversation_file(lms_path)?;
+        let _ = runtime.lineage.archive_messages(None, &imported.messages);
+        for m in imported.messages {
+            let _ = runtime.session.append(m, None);
+        }
+        let rep = runtime.compact_now(false, None).await?;
+        import_banner = Some(format!(
+            "Rescued LM Studio chat '{}' ({} orig tok, {} thinking steps stripped) -> compacted to ~{} tok in {:.0}ms! Full history archived in SQLite FTS5.",
+            imported.title,
+            imported
+                .original_token_count
+                .unwrap_or(imported.imported_estimated_tokens),
+            imported.thinking_steps_stripped,
+            rep.tokens_after,
+            rep.latency_ms
+        ));
+    }
+
     let usable_limit = runtime.token_budget().usable_message_limit();
+    let initial_tokens = estimate_messages_tokens(&runtime.build_active_prompt());
     let skills_count = runtime.skills.len();
     let runtime = Arc::new(Mutex::new(runtime));
 
+    // Phase 2 Platform Modes: --acp or --serve
+    if cli.acp {
+        let res = acp::run_acp_stdio(Arc::clone(&runtime)).await;
+        if let Some(gw) = mcp_gateway_handle {
+            gw.shutdown().await;
+        }
+        return res;
+    }
+    if let Some(addr) = &cli.serve {
+        let res = serve::run_http_gateway(addr, Arc::clone(&runtime)).await;
+        if let Some(gw) = mcp_gateway_handle {
+            gw.shutdown().await;
+        }
+        return res;
+    }
+
     let mut app = AppState {
         entries: Vec::new(),
+        streaming_idx: None,
         input: String::new(),
         scroll: 0,
         busy: false,
         status_line: "Ready — type a message or `/` for commands".into(),
         last_kv_hit_pct: None,
-        last_prompt_tokens: 0,
+        last_prompt_tokens: initial_tokens,
         usable_limit,
         model_id: model_id.clone(),
         mode: ApprovalMode::Default,
         mcp_summary: mcp_summary.clone(),
         slash_selected: 0,
+        pending_approval: None,
         should_quit: false,
     };
 
@@ -286,15 +400,22 @@ async fn main() -> Result<()> {
             skills_count,
             mcp_summary
                 .as_ref()
-                .map(|s| format!("{} tools ({}/{} servers) collapsed -> 3 BM25 bridge tools", s.total_tools, s.servers_live.len(), s.servers_configured))
+                .map(|s| format!(
+                    "{} tools ({}/{} servers) -> 3 BM25 bridge tools (stateful pool)",
+                    s.total_tools,
+                    s.servers_live.len(),
+                    s.servers_configured
+                ))
                 .unwrap_or_else(|| "disabled".into())
         ),
     );
+    if let Some(banner) = import_banner {
+        app.push("RESCUED", Color::Green, banner);
+    }
     for adv in &silicon.advisories {
         app.push("ADVISORY", Color::Yellow, adv.clone());
     }
 
-    // 5. Launch 60 FPS ratatui loop
     enable_raw_mode()?;
     let mut stdout = io::stdout();
     execute!(stdout, EnterAlternateScreen)?;
@@ -308,6 +429,9 @@ async fn main() -> Result<()> {
     execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
     terminal.show_cursor()?;
 
+    if let Some(gw) = mcp_gateway_handle {
+        gw.shutdown().await;
+    }
     run_res
 }
 
@@ -319,11 +443,11 @@ async fn run_tui_loop(
     ev_rx: &mut mpsc::UnboundedReceiver<AgentEvent>,
 ) -> Result<()> {
     while !app.should_quit {
-        // Drain async agent events without blocking UI
         while let Ok(ev) = ev_rx.try_recv() {
             match ev {
                 AgentEvent::Status(s) => app.status_line = s,
-                AgentEvent::AssistantChunk(c) => app.push("ASSISTANT", Color::Green, c),
+                AgentEvent::AssistantDelta(delta) => app.append_stream_delta(&delta),
+                AgentEvent::AssistantChunk(c) => app.finalize_stream(c),
                 AgentEvent::ToolStart { name, args_preview } => {
                     app.push("TOOL →", Color::Magenta, format!("{name}({args_preview})"));
                 }
@@ -337,6 +461,18 @@ async fn run_tui_loop(
                         if is_err { Color::Red } else { Color::DarkGray },
                         format!("{name}: {result_preview}"),
                     );
+                }
+                AgentEvent::ApprovalNeeded {
+                    tool_name,
+                    args_preview,
+                    responder,
+                } => {
+                    app.status_line = format!("Approval required for '{tool_name}' — [y] Allow / [a] Always / [n] Deny");
+                    app.pending_approval = Some(PendingApproval {
+                        tool_name,
+                        args_preview,
+                        responder,
+                    });
                 }
                 AgentEvent::KvAudit(a) => {
                     app.last_kv_hit_pct = Some(a.prefix_hit_ratio * 100.0);
@@ -364,6 +500,7 @@ async fn run_tui_loop(
                     total_ms,
                     prompt_tokens,
                 } => {
+                    app.streaming_idx = None;
                     app.last_prompt_tokens = prompt_tokens;
                     app.busy = false;
                     app.status_line = format!(
@@ -376,10 +513,39 @@ async fn run_tui_loop(
 
         terminal.draw(|f| draw_ui(f, app))?;
 
-        if event::poll(Duration::from_millis(33))?
+        if event::poll(Duration::from_millis(25))?
             && let Event::Key(key) = event::read()?
             && key.kind == KeyEventKind::Press
         {
+            // Priority 1: Interactive [y/a/n] Approval Modal in DEFAULT mode
+            if app.pending_approval.is_some() {
+                match key.code {
+                    KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
+                        if let Some(p) = app.pending_approval.take() {
+                            let _ = p.responder.send(ApprovalDecision::AllowOnce);
+                        }
+                    }
+                    KeyCode::Char('a') | KeyCode::Char('A') => {
+                        if let Some(p) = app.pending_approval.take() {
+                            let _ = p.responder.send(ApprovalDecision::AllowToolSession);
+                        }
+                    }
+                    KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
+                        if let Some(p) = app.pending_approval.take() {
+                            let _ = p.responder.send(ApprovalDecision::Deny);
+                        }
+                    }
+                    KeyCode::Char('c') if key.modifiers == KeyModifiers::CONTROL => {
+                        if let Some(p) = app.pending_approval.take() {
+                            let _ = p.responder.send(ApprovalDecision::Deny);
+                        }
+                        app.should_quit = true;
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+
             match (key.code, key.modifiers) {
                 (KeyCode::Char('c'), KeyModifiers::CONTROL) => app.should_quit = true,
                 (KeyCode::PageUp, _) => app.scroll = app.scroll.saturating_sub(8),
@@ -411,7 +577,6 @@ async fn run_tui_loop(
                     if raw.is_empty() {
                         continue;
                     }
-                    // If user hit Enter on a partial slash command, expand selected match
                     let submitted = if raw.starts_with('/') && !raw.contains(' ') {
                         let matches = app.matching_slash_commands();
                         if let Some(spec) = matches.get(app.slash_selected) {
@@ -484,7 +649,7 @@ async fn handle_slash_command(
             let deep = parts.contains(&"--deep");
             app.busy = true;
             app.status_line = if deep {
-                "Running Tier-2 LineageFts compaction...".into()
+                "Running KV-cached Summarize-by-Append (LineageFts)...".into()
             } else {
                 "Running HybridThreeTier compaction...".into()
             };
@@ -510,6 +675,43 @@ async fn handle_slash_command(
                     }
                 }
             });
+        }
+        "/export" => {
+            let guard = runtime.lock().await;
+            let default_name = format!("session-{}.md", guard.session.session_id);
+            let target = parts
+                .get(1)
+                .map(PathBuf::from)
+                .unwrap_or_else(|| guard.cwd.join(default_name));
+            match export_session_markdown(&guard.session, &guard.profile.model_id, &target) {
+                Ok(bytes) => app.push(
+                    "EXPORT",
+                    Color::Green,
+                    format!("Exported Obsidian Markdown ({bytes} bytes) -> {}", target.display()),
+                ),
+                Err(e) => app.push("WARN", Color::Yellow, format!("Export failed: {e}")),
+            }
+        }
+        "/rescue" => {
+            let guard = runtime.lock().await;
+            let msgs = guard.build_active_prompt();
+            let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
+            let ts = chrono::Local::now().timestamp_millis();
+            let out_path = PathBuf::from(home)
+                .join(".lmstudio/conversations")
+                .join(format!("{ts}.conversation.json"));
+            match export_lms_rescued_conversation("Silicon Harness", &msgs, &out_path) {
+                Ok(()) => app.push(
+                    "RESCUE",
+                    Color::Green,
+                    format!(
+                        "Wrote clean LM Studio chat (~{} tok) -> {} (refresh LM Studio sidebar to open!)",
+                        estimate_messages_tokens(&msgs),
+                        out_path.display()
+                    ),
+                ),
+                Err(e) => app.push("WARN", Color::Yellow, format!("Rescue export failed: {e}")),
+            }
         }
         "/status" => {
             let snap = capture_silicon_snapshot();
@@ -599,7 +801,7 @@ async fn handle_slash_command(
                     "MCP",
                     Color::Cyan,
                     format!(
-                        "Bm25Bridge3 Active: {} tools across {}/{} live servers ({})\n\
+                        "Bm25Bridge3 (Stateful Pool): {} tools across {}/{} live servers ({})\n\
                          Duplicate tool collisions safely namespaced: {:?}\n\
                          Offline/failed servers: {}",
                         s.total_tools,
@@ -623,7 +825,14 @@ async fn handle_slash_command(
                     .skills
                     .list()
                     .iter()
-                    .map(|s| format!("- {} [{}]: {}", s.name, s.source, s.description.chars().take(80).collect::<String>()))
+                    .map(|s| {
+                        format!(
+                            "- {} [{}]: {}",
+                            s.name,
+                            s.source,
+                            s.description.chars().take(80).collect::<String>()
+                        )
+                    })
                     .collect();
                 app.push("SKILLS", Color::Cyan, list.join("\n"));
             }
@@ -643,7 +852,10 @@ async fn handle_slash_command(
                 app.push(
                     "MODE",
                     Color::Green,
-                    format!("Switched to {} mode (12-pattern hardline floor remains active).", m.as_str().to_uppercase()),
+                    format!(
+                        "Switched to {} mode (12-pattern hardline floor remains active).",
+                        m.as_str().to_uppercase()
+                    ),
                 );
             } else {
                 app.push("WARN", Color::Yellow, "Usage: /mode <plan|default|yolo>");
@@ -654,10 +866,18 @@ async fn handle_slash_command(
             guard.session.active_leaf = None;
             guard.last_summary = None;
             app.last_prompt_tokens = 0;
-            app.push("TREE", Color::Green, "Started fresh branch from root (previous branches remain saved in /tree).");
+            app.push(
+                "TREE",
+                Color::Green,
+                "Started fresh branch from root (previous branches remain saved in /tree).",
+            );
         }
         _ => {
-            app.push("WARN", Color::Yellow, format!("Unknown command '{cmd}'. Type /help for options."));
+            app.push(
+                "WARN",
+                Color::Yellow,
+                format!("Unknown command '{cmd}'. Type /help for options."),
+            );
         }
     }
 }
@@ -673,7 +893,6 @@ fn draw_ui(f: &mut ratatui::Frame, app: &AppState) {
         ])
         .split(f.area());
 
-    // 1. Silicon HUD Header
     let kv_str = app
         .last_kv_hit_pct
         .map(|p| format!("KV {p:.0}%"))
@@ -687,15 +906,28 @@ fn draw_ui(f: &mut ratatui::Frame, app: &AppState) {
     };
 
     let hud_line = Line::from(vec![
-        Span::styled(" SILICON HARNESS ", Style::default().fg(Color::Black).bg(Color::Cyan).add_modifier(Modifier::BOLD)),
+        Span::styled(
+            " SILICON HARNESS ",
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        ),
         Span::raw(format!(" {}  |  ", app.model_id)),
-        Span::styled(format!("[{}]", app.mode.as_str().to_uppercase()), Style::default().fg(mode_color).add_modifier(Modifier::BOLD)),
-        Span::raw(format!("  |  {kv_str}  |  Ctx {ctx_pct:.0}% ({}/{})  |  Swap {swap_mb:.0}MB", app.last_prompt_tokens, app.usable_limit)),
+        Span::styled(
+            format!("[{}]", app.mode.as_str().to_uppercase()),
+            Style::default()
+                .fg(mode_color)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::raw(format!(
+            "  |  {kv_str}  |  Ctx {ctx_pct:.0}% ({}/{})  |  Swap {swap_mb:.0}MB",
+            app.last_prompt_tokens, app.usable_limit
+        )),
     ]);
     let header = Paragraph::new(hud_line).block(Block::default().borders(Borders::ALL));
     f.render_widget(header, chunks[0]);
 
-    // 2. Transcript
     let mut lines: Vec<Line> = Vec::new();
     for e in &app.entries {
         let mut first = true;
@@ -704,7 +936,9 @@ fn draw_ui(f: &mut ratatui::Frame, app: &AppState) {
                 lines.push(Line::from(vec![
                     Span::styled(
                         format!("[{}] ", e.tag),
-                        Style::default().fg(e.color).add_modifier(Modifier::BOLD),
+                        Style::default()
+                            .fg(e.color)
+                            .add_modifier(Modifier::BOLD),
                     ),
                     Span::raw(text_line.to_string()),
                 ]));
@@ -725,7 +959,6 @@ fn draw_ui(f: &mut ratatui::Frame, app: &AppState) {
         .scroll((effective_scroll, 0));
     f.render_widget(transcript, chunks[1]);
 
-    // 3. Input Box
     let prompt_title = if app.busy {
         " Input (running...) "
     } else {
@@ -735,14 +968,13 @@ fn draw_ui(f: &mut ratatui::Frame, app: &AppState) {
         .block(Block::default().title(prompt_title).borders(Borders::ALL));
     f.render_widget(input_widget, chunks[2]);
 
-    // 4. Status Footer
     let footer = Paragraph::new(format!(" {}", app.status_line))
         .style(Style::default().fg(Color::DarkGray));
     f.render_widget(footer, chunks[3]);
 
-    // 5. Floating Live `/` Autocomplete Popup!
+    // Floating Live `/` Autocomplete Popup
     let matches = app.matching_slash_commands();
-    if !matches.is_empty() {
+    if !matches.is_empty() && app.pending_approval.is_none() {
         let popup_h = (matches.len() as u16 + 2).min(chunks[1].height.saturating_sub(1));
         let popup_y = chunks[2].y.saturating_sub(popup_h);
         let popup_area = Rect::new(chunks[2].x, popup_y, chunks[2].width.min(84), popup_h);
@@ -771,5 +1003,38 @@ fn draw_ui(f: &mut ratatui::Frame, app: &AppState) {
         );
         f.render_widget(Clear, popup_area);
         f.render_widget(list, popup_area);
+    }
+
+    // Floating Interactive [y/a/n] Approval Modal (DEFAULT mode)
+    if let Some(pending) = &app.pending_approval {
+        let modal_w = f.area().width.saturating_sub(10).min(78);
+        let modal_h = 8;
+        let x = (f.area().width.saturating_sub(modal_w)) / 2;
+        let y = (f.area().height.saturating_sub(modal_h)) / 2;
+        let area = Rect::new(x, y, modal_w, modal_h);
+
+        let body = vec![
+            Line::from(vec![
+                Span::styled("Tool: ", Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
+                Span::raw(pending.tool_name.clone()),
+            ]),
+            Line::from(format!("Args: {}", pending.args_preview)),
+            Line::from(""),
+            Line::from(vec![
+                Span::styled("[y/Enter] Allow Once   ", Style::default().fg(Color::Green).add_modifier(Modifier::BOLD)),
+                Span::styled("[a] Always (Session)   ", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
+                Span::styled("[n/Esc] Deny", Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)),
+            ]),
+        ];
+        let modal = Paragraph::new(body)
+            .wrap(Wrap { trim: false })
+            .block(
+                Block::default()
+                    .title(" Approval Required (DEFAULT Mode) ")
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(Color::Yellow)),
+            );
+        f.render_widget(Clear, area);
+        f.render_widget(modal, area);
     }
 }

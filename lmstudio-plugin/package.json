@@ -1,0 +1,19 @@
+{
+  "name": "lms-plugin-silicon-compact",
+  "version": "0.1.0",
+  "description": "3-knob, crash-free LM Studio Desktop UI plugin backed by Pure Rust silicon-harness (1ms Tier-1 pruning, KV-cached Summarize-by-Append, SQLite FTS5 archive, and /rescue for 100% stuck chats).",
+  "main": "index.js",
+  "scripts": {
+    "dev": "lms dev",
+    "push": "lms push",
+    "typecheck": "tsc --noEmit"
+  },
+  "license": "MIT",
+  "dependencies": {
+    "@lmstudio/sdk": "^1.5.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "typescript": "^5.6.0"
+  }
+}

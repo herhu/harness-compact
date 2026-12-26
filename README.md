@@ -1,14 +1,13 @@
 # harness-compact (`silicon-harness`)
 
-A **pure-Rust, KV-cache-native, Rattle-contract-inspired** local AI agent harness and empirical benchmark suite engineered specifically for **Apple Silicon 32 GB Unified Memory + LM Studio**.
+A **pure-Rust, KV-cache-native, Rattle-contract-inspired** local AI agent harness, empirical benchmark suite, and 3-knob LM Studio Desktop UI plugin engineered specifically for **Apple Silicon 32 GB Unified Memory + LM Studio**.
 
-Built from first principles (zero agentic frameworks, zero vector-embedding RAG over code) and validated empirically on real hardware before locking in defaults.
+> **Read the Technical Paper:** [`docs/PAPER.md`](docs/PAPER.md) — *Silicon-Aware Harness Engineering: Empirical KV-Cache Physics, BM25 MCP Tool Deferral, and Zero-Stall Context Compaction on 32 GB Apple Silicon*  
+> **Raw Benchmark Scorecard:** [`results/scorecard.md`](results/scorecard.md)
 
 ---
 
 ## Empirical Benchmark Winners (Apple M5 32 GB · `qwen4-35b-a3b-uncensored-heretic-v3`)
-
-Full raw report: [`results/scorecard.md`](results/scorecard.md)
 
 | Subsystem | Empirical Winner | Baseline / Loser | Measured Advantage |
 | :--- | :--- | :--- | :--- |
@@ -20,34 +19,63 @@ Full raw report: [`results/scorecard.md`](results/scorecard.md)
 
 ---
 
-## Architecture (`Cargo` Workspace)
+## Workspace Layout
 
-- `crates/core` — Rattle-style compile-time budget contracts (`TokenBudget`, `FrozenPrefix`, `BoundedPrompt`), Apple Silicon Zero-Swap Residency Governor, bit-perfect KV normalizer & auditor, LM Studio SSE client with Pi truncation guard + Hermes schema coercion, 3-tier `HybridThreeTier` + SQLite FTS5 `LineageStore`, Pi-style JSONL Session Tree (`/tree`, `/fork`, `/rewind`), `agentskills.io` `SKILL.md` + `AGENTS.md` auto-discovery, in-process `.gitignore`-aware search, `FuzzyCascade` editor, and immutable 12-pattern Hardline Safety Floor.
-- `crates/mcp-gateway` — Concurrent stdio MCP JSON-RPC client for `~/.lmstudio/mcp.json`, automatic duplicate-tool namespacing, and SQLite FTS5 BM25 3-tool bridge (`mcp_search` / `mcp_describe` / `mcp_call`).
-- `crates/tui` — 60 FPS `ratatui` terminal harness (`silicon-harness`) with live `/` autocomplete palette and real-time Silicon KV/RAM/Swap HUD.
-- `crates/bench` — 5-part empirical ablation & conformance benchmark suite (`silicon-bench`).
+- `crates/core` — Rattle-style compile-time budget contracts (`TokenBudget`, `FrozenPrefix`, `BoundedPrompt`), Apple Silicon Zero-Swap Residency Governor, bit-perfect KV normalizer & auditor, live SSE streaming + Pi truncation guard + Hermes schema coercion, `HybridThreeTier` + KV-cached **Summarize-by-Append** + SQLite FTS5 LSM `LineageStore`, Pi-style JSONL Session Tree (`/tree`, `/fork`, `/rewind`), `agentskills.io` `SKILL.md` + `AGENTS.md` progressive disclosure, `FuzzyCascade` editor, immutable 12-pattern Hardline Safety Floor, and LM Studio `.conversation.json` importer/rescuer (`--import-lms`, `/rescue`, `/export`).
+- `crates/mcp-gateway` — Concurrent stdio MCP discoverer, collision-free `{server}__{tool}` namespacing, SQLite FTS5 `Bm25Bridge3` (`mcp_search` / `mcp_describe` / `mcp_call`), and **`PersistentMcpPool`** (keeps stateful servers like `radare2`/`rea` hot across calls).
+- `crates/tui` — Multi-mode `silicon-harness` binary:
+  - **60 FPS `ratatui` TUI** with live word-by-word streaming, `/` autocomplete palette, interactive `[y/a/n]` approval modal, and real-time Silicon KV/RAM/Swap HUD.
+  - **`--import-lms <chat.conversation.json>`** — rescues 100%-stuck LM Studio chats directly.
+  - **`--acp`** — Agent Client Protocol stdio JSON-RPC server (Zed / JetBrains / meta-harnesses).
+  - **`--serve 127.0.0.1:8787`** — OpenAI-compatible HTTP gateway (`/v1/chat/completions`, `/v1/compact`).
+  - **`--compact-stdin`** — sub-millisecond JSON compaction bridge powering the LM Studio Desktop UI plugin.
+- `crates/bench` — 5-part empirical ablation & conformance suite (`silicon-bench`).
+- `lmstudio-plugin/` — Ultra-thin, **3-knob, crash-free LM Studio Desktop UI plugin** (`herhu/silicon-compact`) backed by the compiled Rust binary, supporting `/compact`, `/compact --deep`, `/rescue`, and `/status` right inside LM Studio Desktop!
+- `docs/PAPER.md` — Full engineering paper with empirical tables and methodology.
 
 ---
 
 ## Quick Start
 
-### 1. Build & Test
+### 1. Build & Verify (18 Tests + Strict Clippy)
 ```bash
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 cargo build --release --workspace
 ```
 
-### 2. Launch the Interactive `/` TUI Harness
+### 2. Use Directly Inside LM Studio Desktop UI (`lmstudio-plugin/`)
+```bash
+cd lmstudio-plugin
+npm install
+lms dev
+```
+Then enable **`herhu/silicon-compact`** in LM Studio's Plugins sidebar (only 3 knobs: `Auto-compact`, `Trigger %`, `Keep recent tokens`). Inside any LM Studio chat—even one stuck at `100.0%`—type:
+- `/compact` (instant 1 ms Tier-1 tool-output prune)
+- `/compact --deep` (KV-cached Summarize-by-Append)
+- `/rescue` (writes a brand-new ~5% context-ring continuation chat right into `~/.lmstudio/conversations/`!)
+- `/status`
+
+### 3. Launch the 60 FPS Standalone Rust TUI (or Rescue a 100%-Stuck Chat)
 ```bash
 lms server start
 LM_API_TOKEN="<your-token>" ./target/release/silicon-harness
-```
-Inside the TUI, type `/` to open the live autocomplete palette:
-- `/compact` (or `/compact --deep` for Tier-2 SQLite FTS5 Lineage summary)
-- `/status` · `/kv` · `/tree` · `/fork <id>` · `/rewind [N]` · `/mcp` · `/skills` · `/mode <plan|default|yolo>` · `/clear`
 
-### 3. Re-Run Empirical Benchmarks on Any Local Model
+# Or import & rescue a stuck LM Studio conversation immediately:
+LM_API_TOKEN="<your-token>" ./target/release/silicon-harness \
+  --import-lms ~/.lmstudio/conversations/<id>.conversation.json
+```
+
+### 4. Platform Modes (`--acp` & `--serve`)
+```bash
+# Agent Client Protocol (Zed / IDE / Meta-Harness)
+LM_API_TOKEN="<your-token>" ./target/release/silicon-harness --acp
+
+# OpenAI-Compatible "Agent-as-a-Model" HTTP Gateway
+LM_API_TOKEN="<your-token>" ./target/release/silicon-harness --serve 127.0.0.1:8787
+```
+
+### 5. Re-Run Phase 0 Benchmarks on Any Local Model
 ```bash
 LM_API_TOKEN="<your-token>" ./target/release/silicon-bench all
 ```
