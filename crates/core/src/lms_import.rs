@@ -289,16 +289,69 @@ pub fn export_session_markdown(
 }
 
 /// Writes a clean, compacted LM Studio `.conversation.json` file so a 100%-stuck chat can be
-/// resumed immediately inside LM Studio Desktop with a fresh ~5% context ring!
+/// resumed immediately inside LM Studio Desktop with a fresh low-percentage context ring,
+/// automatically inheriting the active model + enabled plugins from the most recent chat!
 pub fn export_lms_rescued_conversation(
     title: &str,
     messages: &[Message],
     out_path: &Path,
 ) -> Result<()> {
     let now_ms = Utc::now().timestamp_millis();
+    let hm = chrono::Local::now().format("%H:%M");
+
+    // Inherit `lastUsedModel`, `plugins`, `pluginConfigs`, and original title from the
+    // most recently modified conversation in the target folder (if available).
+    let mut inherited_title: Option<String> = None;
+    let mut inherited_model: Option<Value> = None;
+    let mut inherited_plugins: Value = json!(["herhu/silicon-compact"]);
+    let mut inherited_plugin_configs: Value = json!({});
+
+    if let Some(dir) = out_path.parent()
+        && let Ok(entries) = std::fs::read_dir(dir)
+    {
+        let mut latest: Option<(std::time::SystemTime, std::path::PathBuf)> = None;
+        for e in entries.flatten() {
+            let p = e.path();
+            if p.extension().and_then(|s| s.to_str()) == Some("json")
+                && p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.ends_with(".conversation.json"))
+                && let Ok(meta) = e.metadata()
+                && let Ok(mtime) = meta.modified()
+                && latest.as_ref().is_none_or(|(t, _)| mtime > *t)
+            {
+                latest = Some((mtime, p));
+            }
+        }
+        if let Some((_, src_path)) = latest
+            && let Ok(raw) = std::fs::read_to_string(src_path)
+            && let Ok(v) = serde_json::from_str::<Value>(&raw)
+        {
+            if let Some(n) = v.get("name").and_then(Value::as_str)
+                && !n.is_empty()
+                && !n.contains("(Rescued")
+            {
+                inherited_title = Some(n.to_string());
+            }
+            if let Some(m) = v.get("lastUsedModel") {
+                inherited_model = Some(m.clone());
+            }
+            if let Some(p) = v.get("plugins") {
+                inherited_plugins = p.clone();
+            }
+            if let Some(pc) = v.get("pluginConfigs") {
+                inherited_plugin_configs = pc.clone();
+            }
+        }
+    }
+
     let mut lms_msgs = Vec::new();
     for m in messages {
         if m.role == Role::System {
+            continue;
+        }
+        // Strip slash-command bookkeeping messages (/status, /compact, /rescue) from rescued chat
+        if m.role == Role::User && m.content.trim().starts_with('/') {
             continue;
         }
         let role = match m.role {
@@ -314,6 +367,9 @@ pub fn export_lms_rescued_conversation(
         } else {
             m.content.clone()
         };
+        if text.trim().is_empty() {
+            continue;
+        }
         lms_msgs.push(json!({
             "versions": [{
                 "type": "singleStep",
@@ -324,8 +380,11 @@ pub fn export_lms_rescued_conversation(
         }));
     }
 
-    let doc = json!({
-        "name": format!("{title} (Rescued)"),
+    let base_title = inherited_title.as_deref().unwrap_or(title);
+    let final_title = format!("{base_title} (Rescued {hm})");
+
+    let mut doc = json!({
+        "name": final_title,
         "pinned": false,
         "createdAt": now_ms,
         "preset": "",
@@ -341,11 +400,14 @@ pub fn export_lms_rescued_conversation(
         "clientInputFiles": [],
         "userFilesSizeBytes": 0,
         "notes": [],
-        "plugins": [],
-        "pluginConfigs": {},
+        "plugins": inherited_plugins,
+        "pluginConfigs": inherited_plugin_configs,
         "disabledPluginTools": [],
         "looseFiles": []
     });
+    if let Some(model_obj) = inherited_model {
+        doc["lastUsedModel"] = model_obj;
+    }
 
     if let Some(parent) = out_path.parent()
         && !parent.as_os_str().is_empty()
