@@ -215,12 +215,45 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
       const isRescue = cmd === "/rescue";
       const status = ctl.createStatus({
         status: "loading",
-        text: isRescue
-          ? "Rust engine rescuing chat into fresh LM Studio conversation..."
-          : forceDeep
-            ? "Running Rust KV-cached Summarize-by-Append..."
-            : "Running Rust 1ms HybridThreeTier compaction...",
+        text: forceDeep
+          ? "Running native SDK deep summary (collapsing to ~6K tok)..."
+          : isRescue
+            ? "Rust engine rescuing chat into fresh LM Studio conversation..."
+            : "Running Rust HybridThreeTier compaction...",
       });
+
+      let prebuiltSummary: string | undefined;
+      if (forceDeep && isRealModel(source)) {
+        // First run instant Tier-1 prune in Rust so the summarizer prompt is small & fast,
+        // then summarize natively via LM Studio SDK (zero HTTP API token needed!).
+        const prePrune = await callRustCompactBridge({
+          messages: priorMessages,
+          context_length: contextLength,
+          auto_compact: true,
+          trigger_percent: cfg.get("triggerPercent"),
+          keep_recent_tokens: cfg.get("keepRecentTokens"),
+          force: true,
+          force_deep: false,
+          model: modelId,
+        });
+        const sumChat = buildChatFromWire(prePrune.messages);
+        sumChat.append(
+          "user",
+          "[COMPACTION REQUEST — DO NOT CALL TOOLS]\n" +
+            "Produce ONE concise technical handoff summarizing everything accomplished so far so we can reset the context window cleanly.\n" +
+            "Preserve ALL exact file paths, URLs, SHA-256 hashes, ports, commands, numbers, and negative constraints.\n" +
+            "Use these exact Markdown sections:\n" +
+            "## Objective\n## Constraints & Rules\n## Verified Facts & Artifacts\n## Work State & Next Move",
+        );
+        const pred = source.respond(sumChat, {
+          maxTokens: 1200,
+          temperature: 0.1,
+          contextOverflowPolicy: "truncateMiddle",
+        });
+        ctl.onAborted(() => void pred.cancel());
+        const res = await pred;
+        prebuiltSummary = (res.nonReasoningContent || res.content || "").trim();
+      }
 
       const resp = await callRustCompactBridge({
         messages: priorMessages,
@@ -229,7 +262,8 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
         trigger_percent: cfg.get("triggerPercent"),
         keep_recent_tokens: cfg.get("keepRecentTokens"),
         force: true,
-        force_deep: forceDeep,
+        force_deep: forceDeep && !prebuiltSummary,
+        prebuilt_summary: prebuiltSummary,
         rescue_title: isRescue ? "Rescued Chat" : undefined,
         rescue_to_dir: isRescue
           ? path.join(os.homedir(), ".lmstudio", "conversations")
@@ -247,7 +281,7 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
         style: { type: "customLabel", label: "silicon-compact" },
       });
       const rescueNote = resp.rescued_conversation_path
-        ? `\n• Fresh ~5%-ring LM Studio chat created: ${resp.rescued_conversation_path}\n  (Switch to it in the LM Studio left sidebar to reset the 100% ring completely!)`
+        ? `\n• Fresh low-context LM Studio chat created: ${resp.rescued_conversation_path}\n  (Click it in the left sidebar — your model & plugins are auto-bound!)`
         : "";
       block.appendText(
         `Rust Silicon Compact (${resp.report?.strategy ?? "HybridThreeTier"}):\n` +
@@ -272,17 +306,37 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
   if (ctl.abortSignal.aborted) return;
 
   const pct = Math.round((compactResp.tokens_after / contextLength) * 100);
-  if (compactResp.compacted) {
-    ctl.createStatus({
-      status: "done",
-      text: `Silicon Compact: ~${compactResp.tokens_before.toLocaleString()} → ~${compactResp.tokens_after.toLocaleString()} tok (${pct}%) in ${Math.round(compactResp.report?.latency_ms ?? 0)}ms`,
-    });
-  } else {
-    ctl.createStatus({
-      status: "done",
-      text: `Silicon Compact: ~${compactResp.tokens_after.toLocaleString()} tok (${pct}% of ${contextLength.toLocaleString()})`,
-    });
-  }
+  const prefillLabel = compactResp.compacted
+    ? `Silicon Compact (~${compactResp.tokens_before.toLocaleString()} → ~${compactResp.tokens_after.toLocaleString()} tok, ${pct}%) — prefilling model...`
+    : `Silicon Compact (~${compactResp.tokens_after.toLocaleString()} tok, ${pct}% of ${contextLength.toLocaleString()}) — prefilling model...`;
+  const prefillStatus = ctl.createStatus({
+    status: "loading",
+    text: prefillLabel,
+  });
+  let prefillDone = false;
+  const markPrefillDone = () => {
+    if (!prefillDone) {
+      prefillDone = true;
+      try {
+        prefillStatus.setState({
+          status: "done",
+          text: `Silicon Compact: ~${compactResp.tokens_after.toLocaleString()} tok (${pct}% of ${contextLength.toLocaleString()})`,
+        });
+      } catch {
+        // Ignore if controller closed
+      }
+    }
+  };
+  ctl.onAborted(() => {
+    if (!prefillDone) {
+      prefillDone = true;
+      try {
+        prefillStatus.setState({ status: "canceled", text: "Prefill canceled" });
+      } catch {
+        // Ignore
+      }
+    }
+  });
 
   const view = buildChatFromWire(compactResp.messages);
 
@@ -290,8 +344,12 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
     const block = ctl.createContentBlock();
     await source.respond(view, {
       signal: ctl.abortSignal,
-      onPredictionFragment: (frag) => block.appendText(frag.content),
+      onPredictionFragment: (frag) => {
+        markPrefillDone();
+        block.appendText(frag.content);
+      },
     });
+    markPrefillDone();
     return;
   }
 
@@ -312,6 +370,7 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
       const pred = source.respond(view, { contextOverflowPolicy: "stopAtLimit" });
       ctl.onAborted(() => void pred.cancel());
       await block.pipeFrom(pred);
+      markPrefillDone();
       return;
     }
 
@@ -325,6 +384,7 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
       // FIXED BUG from rootmonster/context-compressor:
       // NEVER return a result when `request` is undefined (LM Studio SDK rejects it)!
       handleInvalidToolRequest: (error, request) => {
+        markPrefillDone();
         if (ctl.abortSignal.aborted) return;
         const firstLine = (error.message || String(error)).split(/\r?\n/)[0].slice(0, 200);
         ctl.createStatus({
@@ -340,6 +400,7 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
         if (roundIndex > 0) activeBlock = undefined;
       },
       onPredictionFragment: (fragment) => {
+        markPrefillDone();
         if (ctl.abortSignal.aborted) return;
         if (fragment.reasoningType === "none") {
           thinkingBlock = undefined;
@@ -353,6 +414,7 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
         }
       },
       onToolCallRequestFinalized: (_roundIndex, callId, info) => {
+        markPrefillDone();
         if (ctl.abortSignal.aborted) return;
         mainBlock().appendToolRequest({
           callId,
@@ -362,6 +424,7 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
         });
       },
     });
+    markPrefillDone();
   } finally {
     try {
       toolSession?.[Symbol.dispose]();

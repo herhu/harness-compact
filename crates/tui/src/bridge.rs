@@ -39,6 +39,9 @@ pub struct PluginCompactRequest {
     pub model: String,
     #[serde(default)]
     pub previous_summary: Option<String>,
+    /// Optional summary already generated natively via LM Studio SDK (avoids HTTP auth inside plugins).
+    #[serde(default)]
+    pub prebuilt_summary: Option<String>,
 }
 
 fn default_true() -> bool {
@@ -107,7 +110,42 @@ pub async fn run_compact_stdin_bridge() -> Result<()> {
     let lineage = LineageStore::open_file(&data_dir.join("lineage.sqlite")).ok();
 
     let client = LlmClient::with_api_key(&req.base_url, req.api_key)?;
-    let (final_msgs, report) = if req.force && !req.force_deep {
+    let (final_msgs, report) = if let Some(summary_text) = &req.prebuilt_summary {
+        let t0 = std::time::Instant::now();
+        if let Some(store) = &lineage {
+            let _ = store.archive_messages(None, &normalized);
+            let _ = store.record_epoch(1, summary_text);
+        }
+        let (sys, _middle, tail) =
+            silicon_core::memory::partition_history(&normalized, cfg.keep_recent_tokens);
+        let mut out = Vec::new();
+        if let Some(s) = sys {
+            out.push(s);
+        }
+        out.push(Message::assistant(format!(
+            "<compacted-state mode=\"deep\">\n{summary_text}\n</compacted-state>"
+        )));
+        out.extend(tail);
+        let (sealed, used_emergency_rescue) =
+            match silicon_core::contracts::BoundedPrompt::try_seal(out.clone(), budget) {
+                Ok(b) => (b, false),
+                Err(_) => (
+                    silicon_core::contracts::BoundedPrompt::emergency_seal(out, budget),
+                    true,
+                ),
+            };
+        let tokens_after = sealed.estimated_tokens();
+        let rep = CompactionReport {
+            strategy: StrategyKind::LineageFts,
+            tokens_before,
+            tokens_after,
+            latency_ms: t0.elapsed().as_secs_f64() * 1000.0,
+            llm_calls: 1,
+            used_emergency_rescue,
+            summary_preview: summary_text.chars().take(400).collect(),
+        };
+        (sealed.into_messages(), rep)
+    } else if req.force && !req.force_deep {
         let t0 = std::time::Instant::now();
         if let Some(store) = &lineage {
             let _ = store.archive_messages(None, &normalized);
