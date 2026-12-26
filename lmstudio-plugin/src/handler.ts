@@ -5,31 +5,17 @@ import * as path from "node:path";
 import {
   Chat,
   type LLM,
+  type LLMPredictionStats,
   type PredictionLoopHandlerController,
   type Tool,
 } from "@lmstudio/sdk";
 import { configSchematics } from "./config";
-
-interface WireMessage {
-  role: "system" | "user" | "assistant" | "tool";
-  content: string;
-  name?: string;
-  tool_call_id?: string;
-}
-
-interface RustCompactResponse {
-  compacted: boolean;
-  messages: WireMessage[];
-  tokens_before: number;
-  tokens_after: number;
-  report?: {
-    strategy: string;
-    latency_ms: number;
-    llm_calls: number;
-    used_emergency_rescue: boolean;
-  };
-  rescued_conversation_path?: string;
-}
+import {
+  type CompactBridgePayload,
+  type CompactBridgeResponse,
+  type WireMessage,
+  runTsFallbackCompact,
+} from "./fallback";
 
 const RUST_BIN =
   process.env.SILICON_HARNESS_BIN ??
@@ -42,7 +28,7 @@ const RUST_BIN =
     "silicon-harness",
   );
 
-function callRustCompactBridge(payload: Record<string, unknown>): Promise<RustCompactResponse> {
+function callRustBinary(payload: CompactBridgePayload): Promise<CompactBridgeResponse> {
   return new Promise((resolve, reject) => {
     const child = spawn(RUST_BIN, ["--compact-stdin"], {
       stdio: ["pipe", "pipe", "pipe"],
@@ -63,7 +49,8 @@ function callRustCompactBridge(payload: Record<string, unknown>): Promise<RustCo
         return;
       }
       try {
-        resolve(JSON.parse(stdout.trim()) as RustCompactResponse);
+        const parsed = JSON.parse(stdout.trim()) as Omit<CompactBridgeResponse, "engine">;
+        resolve({ ...parsed, engine: "rust" });
       } catch (e) {
         reject(new Error(`Invalid JSON from Rust bridge: ${String(e)}`));
       }
@@ -71,6 +58,21 @@ function callRustCompactBridge(payload: Record<string, unknown>): Promise<RustCo
     child.stdin.write(JSON.stringify(payload));
     child.stdin.end();
   });
+}
+
+/**
+ * Uses the Pure Rust `silicon-harness` engine when installed locally,
+ * and seamlessly falls back to the zero-dependency TypeScript engine otherwise.
+ */
+async function compactMessages(payload: CompactBridgePayload): Promise<CompactBridgeResponse> {
+  if (fs.existsSync(RUST_BIN)) {
+    try {
+      return await callRustBinary(payload);
+    } catch {
+      // Fall back cleanly to pure-TS engine if binary is incompatible or unavailable
+    }
+  }
+  return runTsFallbackCompact(payload);
 }
 
 function toWireMessages(history: Chat): WireMessage[] {
@@ -129,6 +131,22 @@ function buildChatFromWire(messages: WireMessage[]): Chat {
   return chat;
 }
 
+/**
+ * Counts exact tokens using the loaded model's own prompt template & tokenizer.
+ * Returns undefined if the source does not support tokenization (safe fallback to estimates).
+ */
+async function countExactTokens(source: unknown, chat: Chat): Promise<number | undefined> {
+  if (!isRealModel(source)) return undefined;
+  try {
+    const formatted = await source.applyPromptTemplate(chat);
+    const count = await source.countTokens(formatted);
+    if (Number.isFinite(count) && count >= 0) return count;
+  } catch {
+    // Some runtimes/models may not support applyPromptTemplate; fall back gracefully
+  }
+  return undefined;
+}
+
 function renderBar(ratio: number, width = 10): string {
   const clamped = Math.max(0, Math.min(1, ratio));
   const filled = Math.round(clamped * width);
@@ -142,6 +160,10 @@ function formatEta(seconds: number): string {
   const m = Math.floor(s / 60);
   const rem = s % 60;
   return `${m}m ${rem}s`;
+}
+
+function formatTok(n: number, exact: boolean): string {
+  return `${exact ? "" : "~"}${n.toLocaleString()}`;
 }
 
 interface LiveSlotTelemetry {
@@ -216,6 +238,13 @@ function isRealModel(source: unknown): source is LLM {
   );
 }
 
+function buildRingDriftNote(rawPct: number, sentPct: number): string {
+  return (
+    `ℹ️ LM Studio's bottom-right ring counts the visible transcript (${rawPct}%), ` +
+    `not what the model sees (${sentPct}%). Run /rescue anytime to reset the ring in a new session.`
+  );
+}
+
 export async function predictionLoopHandler(
   ctl: PredictionLoopHandlerController,
 ): Promise<void> {
@@ -265,7 +294,7 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
     const priorMessages = wireMessages.slice(0, -1);
 
     if (cmd === "/status" || cmd === "/usage") {
-      const resp = await callRustCompactBridge({
+      const resp = await compactMessages({
         messages: priorMessages,
         context_length: contextLength,
         auto_compact: false,
@@ -274,7 +303,24 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
         force: false,
         model: modelId,
       });
-      const pct = Math.round((resp.tokens_after / contextLength) * 100);
+
+      const exactRaw = await countExactTokens(source, buildChatFromWire(priorMessages));
+      const exactNormalized = await countExactTokens(source, buildChatFromWire(resp.messages));
+      const rawTok = exactRaw ?? resp.tokens_before;
+      const normTok = exactNormalized ?? resp.tokens_after;
+      const isExact = exactNormalized !== undefined;
+      const rawPct = Math.round((rawTok / contextLength) * 100);
+      const normPct = Math.round((normTok / contextLength) * 100);
+      const engineLabel =
+        resp.engine === "rust"
+          ? "Rust silicon-harness (native)"
+          : "TypeScript built-in (zero-dependency)";
+
+      const driftLine =
+        rawPct >= 80 && rawPct - normPct >= 10
+          ? `\n• ${buildRingDriftNote(rawPct, normPct)}`
+          : "";
+
       const block = ctl.createContentBlock({
         includeInContext: false,
         style: { type: "customLabel", label: "silicon-compact" },
@@ -282,9 +328,11 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
       block.appendText(
         `Silicon Compact Status:\n` +
           `• Model: ${modelId || "unknown"} (context: ${contextLength.toLocaleString()} tok)\n` +
-          `• Normalized prompt (after <think> strip): ~${resp.tokens_after.toLocaleString()} tok (${pct}%)\n` +
-          `• Knobs: auto=${cfg.get("autoCompact")} | trigger=${cfg.get("triggerPercent")}% | keep_recent=${cfg.get("keepRecentTokens")} tok\n` +
-          `• Commands: /compact, /compact --deep, /rescue (spawns fresh ~5% ring chat in LM Studio!), /status`,
+          `• Engine: ${engineLabel}\n` +
+          `• Visible transcript: ${formatTok(rawTok, exactRaw !== undefined)} tok (${rawPct}%)\n` +
+          `• Normalized prompt (sent to model): ${formatTok(normTok, isExact)} tok ${renderBar(normTok / contextLength)} ${normPct}%${isExact ? " (model tokenizer verified)" : ""}\n` +
+          `• Knobs: auto=${cfg.get("autoCompact")} | trigger=${cfg.get("triggerPercent")}% | keep_recent=${cfg.get("keepRecentTokens")} tok${driftLine}\n` +
+          `• Commands: /compact, /compact --deep, /rescue (resets UI ring in a new session), /rescue --deep, /status`,
       );
       return;
     }
@@ -297,15 +345,13 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
         text: forceDeep
           ? "Running native SDK deep summary (collapsing to ~6K tok)..."
           : isRescue
-            ? "Rust engine rescuing chat into fresh LM Studio conversation..."
-            : "Running Rust HybridThreeTier compaction...",
+            ? "Rescuing chat into a fresh low-context LM Studio session..."
+            : "Running HybridThreeTier compaction...",
       });
 
       let prebuiltSummary: string | undefined;
       if (forceDeep && isRealModel(source)) {
-        // First run instant Tier-1 prune in Rust so the summarizer prompt is small & fast,
-        // then summarize natively via LM Studio SDK (zero HTTP API token needed!).
-        const prePrune = await callRustCompactBridge({
+        const prePrune = await compactMessages({
           messages: priorMessages,
           context_length: contextLength,
           auto_compact: true,
@@ -334,7 +380,7 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
         prebuiltSummary = (res.nonReasoningContent || res.content || "").trim();
       }
 
-      const resp = await callRustCompactBridge({
+      const resp = await compactMessages({
         messages: priorMessages,
         context_length: contextLength,
         auto_compact: true,
@@ -350,29 +396,47 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
         model: modelId,
       });
 
+      const exactBefore = await countExactTokens(source, buildChatFromWire(priorMessages));
+      const exactAfter = await countExactTokens(source, buildChatFromWire(resp.messages));
+      const tokBefore = exactBefore ?? resp.tokens_before;
+      const tokAfter = exactAfter ?? resp.tokens_after;
+      const isExact = exactBefore !== undefined && exactAfter !== undefined;
+      const rawPct = Math.round((tokBefore / contextLength) * 100);
+      const afterPct = Math.round((tokAfter / contextLength) * 100);
+      const savedTok = Math.max(0, tokBefore - tokAfter);
+      const savedPct = tokBefore > 0 ? Math.round((savedTok / tokBefore) * 100) : 0;
+
       status.setState({
         status: "done",
-        text: `Compacted ~${resp.tokens_before.toLocaleString()} → ~${resp.tokens_after.toLocaleString()} tok in ${Math.round(resp.report?.latency_ms ?? 0)}ms`,
+        text: `Compacted ${formatTok(tokBefore, isExact)} → ${formatTok(tokAfter, isExact)} tok ${renderBar(tokAfter / contextLength)} ${afterPct}% (-${savedPct}%) in ${Math.round(resp.report?.latency_ms ?? 0)}ms`,
       });
 
       const block = ctl.createContentBlock({
         includeInContext: false,
         style: { type: "customLabel", label: "silicon-compact" },
       });
+      const archiveLine =
+        resp.engine === "rust"
+          ? `\n• Verbatim history archived in ~/.harness-compact/lineage.sqlite`
+          : `\n• Engine: built-in TypeScript fallback (install Rust silicon-harness for SQLite FTS5 archive)`;
       const rescueNote = resp.rescued_conversation_path
-        ? `\n• Fresh low-context LM Studio chat created: ${resp.rescued_conversation_path}\n  (Click it in the left sidebar — your model & plugins are auto-bound!)`
-        : "";
+        ? `\n• Fresh low-context LM Studio session created: ${resp.rescued_conversation_path}\n  (Switch to it in the left sidebar — your model & plugins are auto-bound!)`
+        : rawPct >= 80 && rawPct - afterPct >= 10
+          ? `\n• ${buildRingDriftNote(rawPct, afterPct)}`
+          : "";
+
       block.appendText(
-        `Rust Silicon Compact (${resp.report?.strategy ?? "HybridThreeTier"}):\n` +
-          `• Tokens: ~${resp.tokens_before.toLocaleString()} → ~${resp.tokens_after.toLocaleString()} tok (${Math.round(resp.report?.latency_ms ?? 0)}ms, llm_calls=${resp.report?.llm_calls ?? 0})\n` +
-          `• Verbatim history archived in ~/.harness-compact/lineage.sqlite${rescueNote}`,
+        `Silicon Compact (${resp.report?.strategy ?? "hybrid_three_tier"}):\n` +
+          `• Tokens${isExact ? " (model tokenizer verified)" : ""}: ${formatTok(tokBefore, isExact)} → ${formatTok(tokAfter, isExact)} tok ${renderBar(tokAfter / contextLength)} ${afterPct}% (saved ${savedTok.toLocaleString()} tok, ${Math.round(resp.report?.latency_ms ?? 0)}ms, llm_calls=${resp.report?.llm_calls ?? 0})` +
+          archiveLine +
+          rescueNote,
       );
       return;
     }
   }
 
-  // Normal turn: run Rust HybridThreeTier + KV normalization + Tier-3 emergency seal!
-  const compactResp = await callRustCompactBridge({
+  // Normal turn: run HybridThreeTier + KV normalization + Tier-3 emergency seal!
+  const compactResp = await compactMessages({
     messages: wireMessages,
     context_length: contextLength,
     auto_compact: cfg.get("autoCompact"),
@@ -384,18 +448,33 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
 
   if (ctl.abortSignal.aborted) return;
 
-  const pct = Math.round((compactResp.tokens_after / contextLength) * 100);
+  const view = buildChatFromWire(compactResp.messages);
+
+  // Measure exact tokens via the loaded model's own tokenizer before sending
+  const [exactRawTok, exactSentTok] = await Promise.all([
+    countExactTokens(source, history),
+    countExactTokens(source, view),
+  ]);
+  if (ctl.abortSignal.aborted) return;
+
+  const rawTok = exactRawTok ?? compactResp.tokens_before;
+  const sentTok = exactSentTok ?? compactResp.tokens_after;
+  const hasExactTok = exactSentTok !== undefined;
+  const rawPct = Math.round((rawTok / contextLength) * 100);
+  const sentPct = Math.round((sentTok / contextLength) * 100);
+
   const prefillStartMs = Date.now();
   const logStartOffset = currentLogByteOffset();
   const prefillLabel = compactResp.compacted
-    ? `Silicon Compact (~${compactResp.tokens_before.toLocaleString()} → ~${compactResp.tokens_after.toLocaleString()} tok, ${pct}%) — prefilling [░░░░░░░░░░] 0%`
-    : `Silicon Compact (~${compactResp.tokens_after.toLocaleString()} tok, ${pct}%) — prefilling [░░░░░░░░░░] 0%`;
+    ? `Silicon Compact (${formatTok(rawTok, exactRawTok !== undefined)} → ${formatTok(sentTok, hasExactTok)} tok, ${sentPct}%) — prefilling [░░░░░░░░░░] 0%`
+    : `Silicon Compact (${formatTok(sentTok, hasExactTok)} tok, ${sentPct}%) — prefilling [░░░░░░░░░░] 0%`;
   const prefillStatus = ctl.createStatus({
     status: "loading",
     text: prefillLabel,
   });
   let prefillDone = false;
   let lastKvKeepPct: number | undefined;
+  let verifiedStats: LLMPredictionStats | undefined;
 
   const updatePrefillProgress = (progress: number) => {
     if (prefillDone || ctl.abortSignal.aborted) return;
@@ -409,7 +488,48 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
     try {
       prefillStatus.setState({
         status: "loading",
-        text: `Prefilling ~${compactResp.tokens_after.toLocaleString()} tok ${renderBar(p)} ${Math.round(p * 100)}%${speedStr}${kvStr}${etaStr}`,
+        text: `Prefilling ${formatTok(sentTok, hasExactTok)} tok ${renderBar(p)} ${Math.round(p * 100)}%${speedStr}${kvStr}${etaStr}`,
+      });
+    } catch {
+      // Ignore if controller closed
+    }
+  };
+
+  const renderFinalReceipt = (stats?: LLMPredictionStats) => {
+    if (stats) verifiedStats = stats;
+    const enginePromptTok = verifiedStats?.promptTokensCount;
+    const effectiveTok = enginePromptTok ?? sentTok;
+    const effectivePct = Math.round((effectiveTok / contextLength) * 100);
+    const savedTok = Math.max(0, rawTok - effectiveTok);
+
+    const tel = readLiveSlotTelemetry(logStartOffset);
+    if (tel.kvKeepPct !== undefined) lastKvKeepPct = tel.kvKeepPct;
+    const kvStr = lastKvKeepPct !== undefined ? ` · KV reuse ${lastKvKeepPct}%` : "";
+
+    const ttftSec =
+      verifiedStats?.timeToFirstTokenSec ?? Math.max(0.1, (Date.now() - prefillStartMs) / 1000);
+    const ttftStr = ` · TTFT ${ttftSec < 10 ? `${ttftSec.toFixed(1)}s` : formatEta(ttftSec)}`;
+
+    const savedStr =
+      savedTok >= 250
+        ? ` (saved ${savedTok.toLocaleString()} tok vs transcript)`
+        : "";
+    const verifiedStr =
+      enginePromptTok !== undefined
+        ? ` · llama.cpp verified: ${enginePromptTok.toLocaleString()} tok`
+        : hasExactTok
+          ? " · tokenizer verified"
+          : "";
+
+    const displayTok =
+      enginePromptTok !== undefined
+        ? enginePromptTok.toLocaleString()
+        : formatTok(sentTok, hasExactTok);
+
+    try {
+      prefillStatus.setState({
+        status: "done",
+        text: `Real context: ${displayTok} / ${contextLength.toLocaleString()} tok ${renderBar(effectiveTok / contextLength)} ${effectivePct}%${savedStr}${verifiedStr}${kvStr}${ttftStr}`,
       });
     } catch {
       // Ignore if controller closed
@@ -419,20 +539,28 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
   const markPrefillDone = () => {
     if (!prefillDone) {
       prefillDone = true;
-      const elapsedSec = Math.max(0.1, (Date.now() - prefillStartMs) / 1000);
-      const tel = readLiveSlotTelemetry(logStartOffset);
-      if (tel.kvKeepPct !== undefined) lastKvKeepPct = tel.kvKeepPct;
-      const kvStr = lastKvKeepPct !== undefined ? ` · KV reuse ${lastKvKeepPct}%` : "";
+      renderFinalReceipt();
+    }
+  };
+
+  let driftNoteShown = false;
+  const maybeShowRingDriftNote = () => {
+    if (driftNoteShown || ctl.abortSignal.aborted) return;
+    const effectiveTok = verifiedStats?.promptTokensCount ?? sentTok;
+    const effectivePct = Math.round((effectiveTok / contextLength) * 100);
+    if (rawPct >= 80 && rawPct - effectivePct >= 10) {
+      driftNoteShown = true;
       try {
-        prefillStatus.setState({
+        ctl.createStatus({
           status: "done",
-          text: `Silicon Compact: ~${compactResp.tokens_after.toLocaleString()} tok (${pct}%) · Prefill ${formatEta(elapsedSec)}${kvStr}`,
+          text: buildRingDriftNote(rawPct, effectivePct),
         });
       } catch {
         // Ignore if controller closed
       }
     }
   };
+
   ctl.onAborted(() => {
     if (!prefillDone) {
       prefillDone = true;
@@ -444,8 +572,6 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
     }
   });
 
-  const view = buildChatFromWire(compactResp.messages);
-
   if (!isRealModel(source)) {
     const block = ctl.createContentBlock();
     await source.respond(view, {
@@ -456,6 +582,7 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
       },
     });
     markPrefillDone();
+    maybeShowRingDriftNote();
     return;
   }
 
@@ -479,7 +606,14 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
       });
       ctl.onAborted(() => void pred.cancel());
       await block.pipeFrom(pred);
-      markPrefillDone();
+      try {
+        const res = await pred.result();
+        prefillDone = true;
+        renderFinalReceipt(res.stats);
+      } catch {
+        markPrefillDone();
+      }
+      maybeShowRingDriftNote();
       return;
     }
 
@@ -491,6 +625,10 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
       signal: ctl.abortSignal,
       contextOverflowPolicy: "stopAtLimit",
       onPromptProcessingProgress: (_roundIndex, progress) => updatePrefillProgress(progress),
+      onPredictionCompleted: (predictionResult) => {
+        prefillDone = true;
+        renderFinalReceipt(predictionResult.stats);
+      },
       // FIXED BUG from rootmonster/context-compressor:
       // NEVER return a result when `request` is undefined (LM Studio SDK rejects it)!
       handleInvalidToolRequest: (error, request) => {
@@ -535,6 +673,7 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
       },
     });
     markPrefillDone();
+    maybeShowRingDriftNote();
   } finally {
     try {
       toolSession?.[Symbol.dispose]();

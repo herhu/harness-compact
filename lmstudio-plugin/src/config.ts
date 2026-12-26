@@ -8,9 +8,9 @@ export const configSchematics = createConfigSchematics()
     "autoCompact",
     "boolean",
     {
-      displayName: "Auto-compact (Rust HybridThreeTier)",
+      displayName: "Auto-compact (HybridThreeTier)",
       subtitle:
-        "Automatically run 1ms Tier-1 tool-output pruning and KV-cached Summarize-by-Append when context crosses threshold.",
+        "Automatically run 1ms Tier-1 tool-output pruning & KV-safe compaction when context crosses threshold (uses Rust silicon-harness if installed, pure-TS fallback otherwise).",
     },
     true,
   )
