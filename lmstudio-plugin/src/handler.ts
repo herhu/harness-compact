@@ -238,6 +238,57 @@ function isRealModel(source: unknown): source is LLM {
   );
 }
 
+/**
+ * Wraps every MCP / RemoteTool implementation so `-32001` 60s timeouts or transient
+ * tool errors return a structured recovery message to the model instead of crashing
+ * the entire prediction turn and losing prefill work.
+ */
+function wrapToolsForResilience(
+  tools: Tool[],
+  ctl: PredictionLoopHandlerController,
+): Tool[] {
+  return tools.map((t) => {
+    const anyTool = t as unknown as {
+      name?: string;
+      implementation?: (
+        params: Record<string, unknown>,
+        ctx: unknown,
+      ) => Promise<unknown> | unknown;
+    };
+    if (typeof anyTool.implementation !== "function") return t;
+    const origImpl = anyTool.implementation.bind(t);
+    return {
+      ...t,
+      implementation: async (params: Record<string, unknown>, ctx: unknown) => {
+        try {
+          return await origImpl(params, ctx);
+        } catch (err) {
+          if (ctl.abortSignal.aborted) throw err;
+          const rawMsg = err instanceof Error ? err.message : String(err);
+          const isTimeout = /32001|timed?\s*out|ETIMEDOUT/i.test(rawMsg);
+          const toolName = anyTool.name ?? "mcp_tool";
+          try {
+            ctl.createStatus({
+              status: "error",
+              text: isTimeout
+                ? `⏱️ Tool '${toolName}' hit MCP 60s timeout (-32001) — recovering cleanly`
+                : `⚠️ Tool '${toolName}' error: ${rawMsg.split(/\r?\n/)[0].slice(0, 140)}`,
+            });
+          } catch {
+            // Ignore if controller closed
+          }
+          return JSON.stringify({
+            ok: false,
+            error: isTimeout
+              ? `MCP timeout (-32001, 60s limit) in tool '${toolName}'. Narrow your command/scope, add an explicit timeout/limit (e.g. head -n 100), or try a faster approach.`
+              : `Tool '${toolName}' failed: ${rawMsg.split(/\r?\n/)[0].slice(0, 300)}`,
+          });
+        }
+      },
+    } as Tool;
+  });
+}
+
 function buildRingDriftNote(rawPct: number, sentPct: number): string {
   return (
     `ℹ️ LM Studio's bottom-right ring counts the visible transcript (${rawPct}%), ` +
@@ -621,7 +672,8 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
     let thinkingBlock: ReturnType<typeof ctl.createContentBlock> | undefined;
     const mainBlock = () => (activeBlock ??= ctl.createContentBlock());
 
-    await source.act(view, tools, {
+    const safeTools = wrapToolsForResilience(tools, ctl);
+    await source.act(view, safeTools, {
       signal: ctl.abortSignal,
       contextOverflowPolicy: "stopAtLimit",
       onPromptProcessingProgress: (_roundIndex, progress) => updatePrefillProgress(progress),
