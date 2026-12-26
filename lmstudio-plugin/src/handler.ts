@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import {
@@ -126,6 +127,84 @@ function buildChatFromWire(messages: WireMessage[]): Chat {
     chat.append(role, content);
   }
   return chat;
+}
+
+function renderBar(ratio: number, width = 10): string {
+  const clamped = Math.max(0, Math.min(1, ratio));
+  const filled = Math.round(clamped * width);
+  return `[${"█".repeat(filled)}${"░".repeat(width - filled)}]`;
+}
+
+function formatEta(seconds: number): string {
+  if (!Number.isFinite(seconds) || seconds <= 0) return "<1s";
+  const s = Math.round(seconds);
+  if (s < 60) return `${s}s`;
+  const m = Math.floor(s / 60);
+  const rem = s % 60;
+  return `${m}m ${rem}s`;
+}
+
+interface LiveSlotTelemetry {
+  kvKeepPct?: number;
+  tokPerSec?: number;
+}
+
+/** Reads the last ~8 KB of today's LM Studio server log to surface real llama.cpp KV reuse (f_keep) & tok/s. */
+function readLiveSlotTelemetry(sinceOffset: number): LiveSlotTelemetry {
+  try {
+    const now = new Date();
+    const yyyy = now.getFullYear();
+    const mm = String(now.getMonth() + 1).padStart(2, "0");
+    const dd = String(now.getDate()).padStart(2, "0");
+    const logDir = path.join(os.homedir(), ".lmstudio", "server-logs", `${yyyy}-${mm}`);
+    const logFile = path.join(logDir, `${yyyy}-${mm}-${dd}.1.log`);
+    if (!fs.existsSync(logFile)) return {};
+    const stat = fs.statSync(logFile);
+    const start = Math.max(sinceOffset, stat.size - 8192);
+    const len = Math.max(0, stat.size - start);
+    if (len === 0) return {};
+    const fd = fs.openSync(logFile, "r");
+    try {
+      const buf = Buffer.alloc(len);
+      fs.readSync(fd, buf, 0, len, start);
+      const chunk = buf.toString("utf8");
+      const out: LiveSlotTelemetry = {};
+      const keepMatches = [...chunk.matchAll(/f_keep\s*=\s*([0-9.]+)/g)];
+      if (keepMatches.length > 0) {
+        const lastKeep = Number.parseFloat(keepMatches[keepMatches.length - 1][1]);
+        if (Number.isFinite(lastKeep)) out.kvKeepPct = Math.round(lastKeep * 100);
+      }
+      const speedMatches = [...chunk.matchAll(/\/\s*([0-9.]+)\s+tokens per second/g)];
+      if (speedMatches.length > 0) {
+        const lastSpeed = Number.parseFloat(speedMatches[speedMatches.length - 1][1]);
+        if (Number.isFinite(lastSpeed)) out.tokPerSec = Math.round(lastSpeed);
+      }
+      return out;
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch {
+    return {};
+  }
+}
+
+function currentLogByteOffset(): number {
+  try {
+    const now = new Date();
+    const yyyy = now.getFullYear();
+    const mm = String(now.getMonth() + 1).padStart(2, "0");
+    const dd = String(now.getDate()).padStart(2, "0");
+    const logFile = path.join(
+      os.homedir(),
+      ".lmstudio",
+      "server-logs",
+      `${yyyy}-${mm}`,
+      `${yyyy}-${mm}-${dd}.1.log`,
+    );
+    return fs.existsSync(logFile) ? fs.statSync(logFile).size : 0;
+  } catch {
+    return 0;
+  }
 }
 
 function isRealModel(source: unknown): source is LLM {
@@ -306,21 +385,48 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
   if (ctl.abortSignal.aborted) return;
 
   const pct = Math.round((compactResp.tokens_after / contextLength) * 100);
+  const prefillStartMs = Date.now();
+  const logStartOffset = currentLogByteOffset();
   const prefillLabel = compactResp.compacted
-    ? `Silicon Compact (~${compactResp.tokens_before.toLocaleString()} → ~${compactResp.tokens_after.toLocaleString()} tok, ${pct}%) — prefilling model...`
-    : `Silicon Compact (~${compactResp.tokens_after.toLocaleString()} tok, ${pct}% of ${contextLength.toLocaleString()}) — prefilling model...`;
+    ? `Silicon Compact (~${compactResp.tokens_before.toLocaleString()} → ~${compactResp.tokens_after.toLocaleString()} tok, ${pct}%) — prefilling [░░░░░░░░░░] 0%`
+    : `Silicon Compact (~${compactResp.tokens_after.toLocaleString()} tok, ${pct}%) — prefilling [░░░░░░░░░░] 0%`;
   const prefillStatus = ctl.createStatus({
     status: "loading",
     text: prefillLabel,
   });
   let prefillDone = false;
+  let lastKvKeepPct: number | undefined;
+
+  const updatePrefillProgress = (progress: number) => {
+    if (prefillDone || ctl.abortSignal.aborted) return;
+    const p = Math.max(0, Math.min(1, progress));
+    const elapsedSec = (Date.now() - prefillStartMs) / 1000;
+    const etaStr = p > 0.03 ? ` · ETA ~${formatEta((elapsedSec / p) * (1 - p))}` : "";
+    const tel = readLiveSlotTelemetry(logStartOffset);
+    if (tel.kvKeepPct !== undefined) lastKvKeepPct = tel.kvKeepPct;
+    const kvStr = lastKvKeepPct !== undefined ? ` · KV reuse ${lastKvKeepPct}%` : "";
+    const speedStr = tel.tokPerSec !== undefined ? ` · ${tel.tokPerSec} tok/s` : "";
+    try {
+      prefillStatus.setState({
+        status: "loading",
+        text: `Prefilling ~${compactResp.tokens_after.toLocaleString()} tok ${renderBar(p)} ${Math.round(p * 100)}%${speedStr}${kvStr}${etaStr}`,
+      });
+    } catch {
+      // Ignore if controller closed
+    }
+  };
+
   const markPrefillDone = () => {
     if (!prefillDone) {
       prefillDone = true;
+      const elapsedSec = Math.max(0.1, (Date.now() - prefillStartMs) / 1000);
+      const tel = readLiveSlotTelemetry(logStartOffset);
+      if (tel.kvKeepPct !== undefined) lastKvKeepPct = tel.kvKeepPct;
+      const kvStr = lastKvKeepPct !== undefined ? ` · KV reuse ${lastKvKeepPct}%` : "";
       try {
         prefillStatus.setState({
           status: "done",
-          text: `Silicon Compact: ~${compactResp.tokens_after.toLocaleString()} tok (${pct}% of ${contextLength.toLocaleString()})`,
+          text: `Silicon Compact: ~${compactResp.tokens_after.toLocaleString()} tok (${pct}%) · Prefill ${formatEta(elapsedSec)}${kvStr}`,
         });
       } catch {
         // Ignore if controller closed
@@ -367,7 +473,10 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
     const tools = toolSession?.tools ?? [];
     if (tools.length === 0) {
       const block = ctl.createContentBlock();
-      const pred = source.respond(view, { contextOverflowPolicy: "stopAtLimit" });
+      const pred = source.respond(view, {
+        contextOverflowPolicy: "stopAtLimit",
+        onPromptProcessingProgress: (progress) => updatePrefillProgress(progress),
+      });
       ctl.onAborted(() => void pred.cancel());
       await block.pipeFrom(pred);
       markPrefillDone();
@@ -381,6 +490,7 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
     await source.act(view, tools, {
       signal: ctl.abortSignal,
       contextOverflowPolicy: "stopAtLimit",
+      onPromptProcessingProgress: (_roundIndex, progress) => updatePrefillProgress(progress),
       // FIXED BUG from rootmonster/context-compressor:
       // NEVER return a result when `request` is undefined (LM Studio SDK rejects it)!
       handleInvalidToolRequest: (error, request) => {
