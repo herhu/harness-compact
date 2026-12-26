@@ -56,6 +56,20 @@ pub fn strip_thinking_blocks(text: &str) -> (String, String) {
     let mut clean = text.to_string();
     let mut extracted = Vec::new();
 
+    // Strip LM Studio's internal synthetic reasoning span marker:
+    // "<reasoning>__LM_STUDIO_INTERNAL_LSEP_SYNTHETIC_REASONING_END_<hex>__<visible>"
+    static LMS_SYNTH: OnceLock<Regex> = OnceLock::new();
+    let synth_re = LMS_SYNTH.get_or_init(|| {
+        Regex::new(r"__LM_STUDIO_INTERNAL_LSEP_SYNTHETIC_REASONING_END_[0-9a-fA-F]+__").unwrap()
+    });
+    if let Some(last_match) = synth_re.find_iter(&clean).last() {
+        let reasoning_part = clean[..last_match.start()].trim();
+        if !reasoning_part.is_empty() {
+            extracted.push(reasoning_part.to_string());
+        }
+        clean = clean[last_match.end()..].to_string();
+    }
+
     for re in pats {
         for cap in re.captures_iter(&clean) {
             if let Some(m) = cap.get(1) {

@@ -250,6 +250,50 @@ pub fn soft_prune_tool_outputs(
     out
 }
 
+/// Aggressive manual `/compact` / `/rescue` pass (0 LLM calls, ~1 ms):
+/// Archives everything to SQLite FTS5, soft-prunes ALL bulky tool outputs (>350 chars)
+/// AND condenses oversized older assistant/user logs (>1,200 chars) outside the recent verbatim tail.
+pub fn aggressive_prune_for_manual_compact(
+    messages: &[Message],
+    keep_recent_tokens: usize,
+) -> Vec<Message> {
+    let (sys, mut middle, tail) = partition_history(messages, keep_recent_tokens);
+    for m in &mut middle {
+        let cap = if m.role == Role::Tool { 350 } else { 1_200 };
+        if m.content.len() > cap {
+            let orig_tokens = m.estimated_tokens();
+            let head_end = floor_char_boundary(&m.content, cap / 2);
+            let tail_start = ceil_char_boundary(
+                &m.content,
+                m.content.len().saturating_sub(cap / 3),
+            );
+            let label = m
+                .name
+                .as_deref()
+                .unwrap_or(match m.role {
+                    Role::Tool => "tool",
+                    Role::Assistant => "assistant",
+                    Role::User => "user",
+                    Role::System => "system",
+                });
+            m.content = format!(
+                "{}\n[Compacted {} (~{} tokens archived in SQLite FTS5)]\n{}",
+                &m.content[..head_end],
+                label,
+                orig_tokens,
+                &m.content[tail_start..]
+            );
+        }
+    }
+    let mut out = Vec::new();
+    if let Some(s) = sys {
+        out.push(s);
+    }
+    out.extend(middle);
+    out.extend(tail);
+    out
+}
+
 fn floor_char_boundary(s: &str, mut idx: usize) -> usize {
     idx = idx.min(s.len());
     while idx > 0 && !s.is_char_boundary(idx) {

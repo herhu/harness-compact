@@ -5,7 +5,10 @@ use silicon_core::contracts::{CompactConfig, TokenBudget, estimate_messages_toke
 use silicon_core::kv::normalize_for_kv;
 use silicon_core::llm::LlmClient;
 use silicon_core::lms_import::export_lms_rescued_conversation;
-use silicon_core::memory::{CompactionParams, CompactionReport, LineageStore, StrategyKind, run_compaction};
+use silicon_core::memory::{
+    CompactionParams, CompactionReport, LineageStore, StrategyKind,
+    aggressive_prune_for_manual_compact, run_compaction,
+};
 use silicon_core::types::{Message, NoThinkStrategy};
 use std::io::Read;
 use std::path::PathBuf;
@@ -104,28 +107,53 @@ pub async fn run_compact_stdin_bridge() -> Result<()> {
     let lineage = LineageStore::open_file(&data_dir.join("lineage.sqlite")).ok();
 
     let client = LlmClient::with_api_key(&req.base_url, req.api_key)?;
-    let strategy = if req.force_deep {
-        StrategyKind::LineageFts
+    let (final_msgs, report) = if req.force && !req.force_deep {
+        let t0 = std::time::Instant::now();
+        if let Some(store) = &lineage {
+            let _ = store.archive_messages(None, &normalized);
+        }
+        let pruned = aggressive_prune_for_manual_compact(&normalized, cfg.keep_recent_tokens);
+        let (sealed, used_emergency_rescue) =
+            match silicon_core::contracts::BoundedPrompt::try_seal(pruned.clone(), budget) {
+                Ok(b) => (b, false),
+                Err(_) => (
+                    silicon_core::contracts::BoundedPrompt::emergency_seal(pruned, budget),
+                    true,
+                ),
+            };
+        let tokens_after = sealed.estimated_tokens();
+        let rep = CompactionReport {
+            strategy: StrategyKind::HybridThreeTier,
+            tokens_before,
+            tokens_after,
+            latency_ms: t0.elapsed().as_secs_f64() * 1000.0,
+            llm_calls: 0,
+            used_emergency_rescue,
+            summary_preview: "[Manual HybridThreeTier prune — 0 LLM calls]".to_string(),
+        };
+        (sealed.into_messages(), rep)
     } else {
-        StrategyKind::HybridThreeTier
+        let strategy = if req.force_deep {
+            StrategyKind::LineageFts
+        } else {
+            StrategyKind::HybridThreeTier
+        };
+        let (sealed, rep) = run_compaction(
+            &normalized,
+            CompactionParams {
+                strategy,
+                budget,
+                cfg,
+                client: &client,
+                model: &req.model,
+                no_think: NoThinkStrategy::ReasoningEffortNone,
+                lineage: lineage.as_ref(),
+                previous_summary: req.previous_summary.as_deref(),
+            },
+        )
+        .await;
+        (sealed.into_messages(), rep)
     };
-
-    let (sealed, report) = run_compaction(
-        &normalized,
-        CompactionParams {
-            strategy,
-            budget,
-            cfg,
-            client: &client,
-            model: &req.model,
-            no_think: NoThinkStrategy::ReasoningEffortNone,
-            lineage: lineage.as_ref(),
-            previous_summary: req.previous_summary.as_deref(),
-        },
-    )
-    .await;
-
-    let final_msgs = sealed.into_messages();
     let tokens_after = estimate_messages_tokens(&final_msgs);
 
     let mut rescued_conversation_path = None;

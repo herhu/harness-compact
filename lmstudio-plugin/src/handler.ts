@@ -76,9 +76,42 @@ function toWireMessages(history: Chat): WireMessage[] {
   const out: WireMessage[] = [];
   for (const msg of history.getMessagesArray()) {
     const role = msg.getRole();
-    const text = msg.getText() ?? "";
-    if (!text.trim()) continue;
-    if (role === "system" || role === "user" || role === "assistant" || role === "tool") {
+    const text = (msg.getText() ?? "").trim();
+
+    const toolReqs = msg.getToolCallRequests();
+    const toolRes = msg.getToolCallResults();
+
+    if (role === "tool" || toolRes.length > 0) {
+      if (toolRes.length > 0) {
+        for (const r of toolRes) {
+          const content =
+            typeof r.content === "string" ? r.content : JSON.stringify(r.content ?? "");
+          if (content.trim()) {
+            out.push({
+              role: "tool",
+              name: "mcp_tool",
+              tool_call_id: r.toolCallId,
+              content,
+            });
+          }
+        }
+      } else if (text) {
+        out.push({ role: "tool", name: "mcp_tool", content: text });
+      }
+      continue;
+    }
+
+    if (role === "assistant" && toolReqs.length > 0) {
+      const reqSummary = toolReqs
+        .map((r) => `[tool_call ${r.name}(${JSON.stringify(r.arguments ?? {})})]`)
+        .join("\n");
+      const combined = text ? `${text}\n${reqSummary}` : reqSummary;
+      out.push({ role: "assistant", content: combined });
+      continue;
+    }
+
+    if (!text) continue;
+    if (role === "system" || role === "user" || role === "assistant") {
       out.push({ role, content: text });
     }
   }
