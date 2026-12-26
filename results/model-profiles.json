@@ -1,0 +1,9 @@
+{
+  "model_id": "qwen4-35b-a3b-uncensored-heretic-v3",
+  "context_length": 145920,
+  "safe_no_think": "reasoning_effort_none",
+  "supports_native_tools": true,
+  "strips_think_tags": true,
+  "needs_schema_coercion": false,
+  "notes": []
+}

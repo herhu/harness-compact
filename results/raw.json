@@ -1,0 +1,338 @@
+{
+  "generated_at": "2026-12-25T23:20:31.374992+00:00",
+  "silicon": {
+    "chip": "Apple M5",
+    "total_ram_gb": 32.0,
+    "swap": {
+      "total_mb": 8192.0,
+      "used_mb": 6740.94,
+      "free_mb": 1451.06
+    },
+    "loaded_models": [
+      {
+        "identifier": "qwen4-35b-a3b-uncensored-heretic-v3",
+        "model": "qwen4-35b-a3b-uncensored-heretic-v3",
+        "status": "IDLE",
+        "size_gb": 37.14,
+        "context_length": 145920,
+        "parallel_slots": 4
+      }
+    ],
+    "advisories": [
+      "Model 'qwen4-35b-a3b-uncensored-heretic-v3' has parallel=4 slots on 32 GB unified memory — lowering to parallel=1 reduces KV-cache RAM by ~4x.",
+      "Model 'qwen4-35b-a3b-uncensored-heretic-v3' weight size (37.14 GB) is near/above 32 GB unified memory — Zero-Swap Governor will forbid secondary model loads.",
+      "macOS swap currently at 6741 MB used — watch for prompt prefill latency spikes."
+    ]
+  },
+  "model_id": "qwen4-35b-a3b-uncensored-heretic-v3",
+  "conformance": {
+    "model_id": "qwen4-35b-a3b-uncensored-heretic-v3",
+    "no_think_probes": [
+      {
+        "strategy": "none",
+        "ok": true,
+        "error": null,
+        "ttft_ms": 17418.425375,
+        "total_ms": 18799.176875,
+        "content_chars": 2,
+        "reasoning_chars": 39,
+        "clean_ok_reply": true
+      },
+      {
+        "strategy": "reasoning_effort_none",
+        "ok": true,
+        "error": null,
+        "ttft_ms": 1327.2252500000002,
+        "total_ms": 1422.8541670000002,
+        "content_chars": 2,
+        "reasoning_chars": 0,
+        "clean_ok_reply": true
+      },
+      {
+        "strategy": "chat_template_disable_thinking",
+        "ok": true,
+        "error": null,
+        "ttft_ms": 184.472291,
+        "total_ms": 1061.42625,
+        "content_chars": 2,
+        "reasoning_chars": 39,
+        "clean_ok_reply": true
+      },
+      {
+        "strategy": "soft_no_think_directive",
+        "ok": true,
+        "error": null,
+        "ttft_ms": 1484.153,
+        "total_ms": 2841.062875,
+        "content_chars": 2,
+        "reasoning_chars": 33,
+        "clean_ok_reply": true
+      }
+    ],
+    "chosen_no_think": "reasoning_effort_none",
+    "native_tool_call_ok": true,
+    "schema_drift_observed": false,
+    "truncation_guard_verified": true,
+    "profile": {
+      "model_id": "qwen4-35b-a3b-uncensored-heretic-v3",
+      "context_length": 145920,
+      "safe_no_think": "reasoning_effort_none",
+      "supports_native_tools": true,
+      "strips_think_tags": true,
+      "needs_schema_coercion": false,
+      "notes": []
+    }
+  },
+  "kv": {
+    "model_id": "qwen4-35b-a3b-uncensored-heretic-v3",
+    "trials": [
+      {
+        "condition": "A_BitPerfectStatic",
+        "target_tokens": 4000,
+        "turn1_ttft_ms": 84429.799709,
+        "turn2_ttft_ms": 2094.324209,
+        "turn1_prompt_tokens": 5098,
+        "turn2_prompt_tokens": 5128,
+        "ttft_speedup_pct": 97.51944903787715,
+        "auditor_reused_ratio": 0.9917032698877501,
+        "swap_delta_mb": 2076.620000000001
+      },
+      {
+        "condition": "B_DynamicTimestamp",
+        "target_tokens": 4000,
+        "turn1_ttft_ms": 80664.275667,
+        "turn2_ttft_ms": 68890.611041,
+        "turn1_prompt_tokens": 5108,
+        "turn2_prompt_tokens": 5138,
+        "ttft_speedup_pct": 14.59588464490067,
+        "auditor_reused_ratio": 0.0,
+        "swap_delta_mb": 698.5699999999997
+      },
+      {
+        "condition": "C_UnstrippedThink",
+        "target_tokens": 4000,
+        "turn1_ttft_ms": 63595.273708999994,
+        "turn2_ttft_ms": 14001.076375,
+        "turn1_prompt_tokens": 5098,
+        "turn2_prompt_tokens": 6032,
+        "ttft_speedup_pct": 77.98409290749137,
+        "auditor_reused_ratio": 0.8042746883039779,
+        "swap_delta_mb": 606.25
+      },
+      {
+        "condition": "A_BitPerfectStatic",
+        "target_tokens": 12000,
+        "turn1_ttft_ms": 210424.126416,
+        "turn2_ttft_ms": 2098.766333,
+        "turn1_prompt_tokens": 15253,
+        "turn2_prompt_tokens": 15283,
+        "ttft_speedup_pct": 99.00260185524029,
+        "auditor_reused_ratio": 0.9973566826367091,
+        "swap_delta_mb": -79.93000000000029
+      },
+      {
+        "condition": "B_DynamicTimestamp",
+        "target_tokens": 12000,
+        "turn1_ttft_ms": 223664.55970800002,
+        "turn2_ttft_ms": 226299.982541,
+        "turn1_prompt_tokens": 15263,
+        "turn2_prompt_tokens": 15293,
+        "ttft_speedup_pct": -1.1782925450686488,
+        "auditor_reused_ratio": 0.0,
+        "swap_delta_mb": -3571.629999999999
+      },
+      {
+        "condition": "C_UnstrippedThink",
+        "target_tokens": 12000,
+        "turn1_ttft_ms": 218342.50229200002,
+        "turn2_ttft_ms": 21413.362708,
+        "turn1_prompt_tokens": 15253,
+        "turn2_prompt_tokens": 16187,
+        "ttft_speedup_pct": 90.19276481527044,
+        "auditor_reused_ratio": 0.9245080774825817,
+        "swap_delta_mb": 320.9400000000005
+      }
+    ]
+  },
+  "tool": {
+    "discovery": {
+      "servers_configured": 10,
+      "servers_live": [
+        "burp",
+        "desktop-project-review",
+        "radare2",
+        "redpent-tools",
+        "samsung-tv",
+        "smartthings",
+        "stv",
+        "terminal",
+        "tv-mcp"
+      ],
+      "servers_failed": [
+        [
+          "rea",
+          "timed out after 6s"
+        ]
+      ],
+      "total_tools": 130,
+      "duplicate_original_names": [
+        "list_devices",
+        "tv_launch",
+        "tv_power",
+        "tv_volume"
+      ]
+    },
+    "raw_catalog_tokens": 16378,
+    "bridge_catalog_tokens": 322,
+    "strategies": [
+      {
+        "strategy": "A_RawAll(120)",
+        "schema_tokens": 14960,
+        "tasks_total": 8,
+        "tasks_correct": 0,
+        "accuracy_pct": 0.0,
+        "avg_turns": 1.0,
+        "avg_latency_ms": 0.0,
+        "malformed_json_count": 0
+      },
+      {
+        "strategy": "B_Bm25Bridge3",
+        "schema_tokens": 322,
+        "tasks_total": 8,
+        "tasks_correct": 8,
+        "accuracy_pct": 100.0,
+        "avg_turns": 3.0,
+        "avg_latency_ms": 30746.4740105,
+        "malformed_json_count": 0
+      },
+      {
+        "strategy": "C_HybridTop8BM25",
+        "schema_tokens": 1122,
+        "tasks_total": 8,
+        "tasks_correct": 3,
+        "accuracy_pct": 37.5,
+        "avg_turns": 1.0,
+        "avg_latency_ms": 28427.020921875,
+        "malformed_json_count": 0
+      }
+    ]
+  },
+  "compact": {
+    "transcript_tokens": 7719,
+    "simulated_budget_tokens": 3859,
+    "entries": [
+      {
+        "report": {
+          "strategy": "soft_tool_prune",
+          "tokens_before": 7719,
+          "tokens_after": 989,
+          "latency_ms": 0.448542,
+          "llm_calls": 0,
+          "used_emergency_rescue": false,
+          "summary_preview": ""
+        },
+        "needles_found": 8,
+        "needles_total": 8,
+        "retention_pct": 100.0,
+        "qa_ttft_ms": 24359.827792,
+        "survived_100pct_overflow": true
+      },
+      {
+        "report": {
+          "strategy": "anchored_incremental",
+          "tokens_before": 7719,
+          "tokens_after": 532,
+          "latency_ms": 136358.920208,
+          "llm_calls": 1,
+          "used_emergency_rescue": false,
+          "summary_preview": "## Objective\nReverse-engineer `/Users/hernan/work/target-v5.apk` and extract its streaming API.\n\n## Constraints & Rules\n- **NEVER** modify `/payments/billing.rs` under any circumstance.\n- Keep local control port **9147** untouched.\n\n## Verified Facts & Artifacts\n- **APK path:** `/Users/hernan/work/target-v5.apk`\n- **SHA-256:** `535da09fe9fa7d643a3cda0546ba57f6`\n- **Embedded HTTP server:** nanohttp"
+        },
+        "needles_found": 8,
+        "needles_total": 8,
+        "retention_pct": 100.0,
+        "qa_ttft_ms": 16352.904875,
+        "survived_100pct_overflow": true
+      },
+      {
+        "report": {
+          "strategy": "chunked_baseline",
+          "tokens_before": 7719,
+          "tokens_after": 825,
+          "latency_ms": 194911.001084,
+          "llm_calls": 2,
+          "used_emergency_rescue": false,
+          "summary_preview": "# Conversation Summary\n\n## Objective\nReverse-engineer `/Users/hernan/work/target-v5.apk` and extract its streaming API.\n\n## Constraints\n- **NEVER** modify `/payments/billing.rs`\n- Keep local control port **9147** untouched\n\n## Progress So Far\n\n### APK Opened & Hashed\n- **SHA256**: `535da09fe9fa7d643a3cda0546ba57f6`\n- APK contains bundled **nanohttpd** (NanoHTTPD library) — hundreds of duplicate `d"
+        },
+        "needles_found": 7,
+        "needles_total": 8,
+        "retention_pct": 87.5,
+        "qa_ttft_ms": 16161.499709000002,
+        "survived_100pct_overflow": true
+      },
+      {
+        "report": {
+          "strategy": "lineage_fts",
+          "tokens_before": 7719,
+          "tokens_after": 564,
+          "latency_ms": 48093.621208000004,
+          "llm_calls": 1,
+          "used_emergency_rescue": false,
+          "summary_preview": "## Objective\nReverse-engineer `/Users/hernan/work/target-v5.apk` and extract its streaming API.\n\n## Constraints & Rules\n- **NEVER** modify `/payments/billing.rs` under any circumstance.\n- Keep local control port **9147** untouched.\n\n## Verified Facts & Artifacts\n| Item | Value |\n|---|---|\n| APK path | `/Users/hernan/work/target-v5.apk` |\n| APK SHA-256 | `535da09fe9fa7d643a3cda0546ba57f6` |\n| Embed"
+        },
+        "needles_found": 8,
+        "needles_total": 8,
+        "retention_pct": 100.0,
+        "qa_ttft_ms": 18135.438709,
+        "survived_100pct_overflow": true
+      },
+      {
+        "report": {
+          "strategy": "hybrid_three_tier",
+          "tokens_before": 7719,
+          "tokens_after": 895,
+          "latency_ms": 0.735167,
+          "llm_calls": 0,
+          "used_emergency_rescue": false,
+          "summary_preview": "[Tier-1 soft prune sufficient — 0 LLM calls]"
+        },
+        "needles_found": 8,
+        "needles_total": 8,
+        "retention_pct": 100.0,
+        "qa_ttft_ms": 22333.46875,
+        "survived_100pct_overflow": true
+      }
+    ]
+  },
+  "edit": {
+    "model_id": "qwen4-35b-a3b-uncensored-heretic-v3",
+    "dialects": [
+      {
+        "dialect": "exact_unique",
+        "tasks_total": 5,
+        "first_try_applied": 5,
+        "semantic_pass": 4,
+        "apply_rate_pct": 100.0,
+        "semantic_pass_pct": 80.0,
+        "avg_latency_ms": 20453.6393414
+      },
+      {
+        "dialect": "fuzzy_cascade",
+        "tasks_total": 5,
+        "first_try_applied": 5,
+        "semantic_pass": 4,
+        "apply_rate_pct": 100.0,
+        "semantic_pass_pct": 80.0,
+        "avg_latency_ms": 20453.6393414
+      },
+      {
+        "dialect": "unified_patch_dsl",
+        "tasks_total": 5,
+        "first_try_applied": 4,
+        "semantic_pass": 4,
+        "apply_rate_pct": 80.0,
+        "semantic_pass_pct": 80.0,
+        "avg_latency_ms": 19394.4275748
+      }
+    ]
+  }
+}
