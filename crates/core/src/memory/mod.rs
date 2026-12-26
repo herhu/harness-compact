@@ -4,6 +4,7 @@ use crate::types::{Message, NoThinkStrategy, Role};
 use anyhow::Result;
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
+use std::sync::Mutex;
 use std::time::Instant;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -34,7 +35,7 @@ pub struct CompactionReport {
 
 /// Hermes-style non-destructive SQLite FTS5 lineage store (BM25 + trigram, zero embeddings, ~1 MB RAM).
 pub struct LineageStore {
-    conn: Connection,
+    conn: Mutex<Connection>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -74,23 +75,33 @@ impl LineageStore {
                 INSERT INTO segments_fts(rowid, content) VALUES (new.id, new.content);
             END;",
         )?;
-        Ok(Self { conn })
+        Ok(Self {
+            conn: Mutex::new(conn),
+        })
     }
 
     pub fn archive_messages(&self, parent_id: Option<i64>, msgs: &[Message]) -> Result<Option<i64>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("lineage mutex poisoned"))?;
         let mut last_id = parent_id;
         for m in msgs {
             let role = format!("{:?}", m.role).to_lowercase();
-            self.conn.execute(
+            conn.execute(
                 "INSERT INTO segments(parent_id, role, content) VALUES (?1, ?2, ?3)",
                 params![last_id, role, m.content],
             )?;
-            last_id = Some(self.conn.last_insert_rowid());
+            last_id = Some(conn.last_insert_rowid());
         }
         Ok(last_id)
     }
 
     pub fn search(&self, query: &str, limit: usize) -> Result<Vec<LineageHit>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("lineage mutex poisoned"))?;
         // Sanitize FTS5 query into OR-ed literal tokens so punctuation/URLs never throw syntax errors.
         let tokens: Vec<String> = query
             .split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-')
@@ -101,7 +112,7 @@ impl LineageStore {
             return Ok(Vec::new());
         }
         let fts_query = tokens.join(" OR ");
-        let mut stmt = self.conn.prepare(
+        let mut stmt = conn.prepare(
             "SELECT s.id, s.role, snippet(segments_fts, 0, '[', ']', '...', 32), bm25(segments_fts) as r
              FROM segments_fts
              JOIN segments s ON s.id = segments_fts.rowid

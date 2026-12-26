@@ -1,12 +1,18 @@
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use silicon_core::agent::ExternalToolBridge;
 use silicon_core::kv::canonical_json_value;
+use silicon_core::llm::coerce_arguments;
+use silicon_core::safety::wrap_untrusted_tool_result;
 use silicon_core::types::ToolSpec;
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::path::Path;
+use std::pin::Pin;
 use std::process::Stdio;
+use std::sync::Mutex;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
@@ -409,6 +415,197 @@ impl ToolCatalogIndex {
                 }),
             },
         ]
+    }
+}
+
+/// Executes a single live MCP `tools/call` over stdio JSON-RPC 2.0 with strict timeout.
+pub async fn call_stdio_tool(
+    server_name: &str,
+    cfg: &McpServerConfig,
+    original_tool_name: &str,
+    arguments: Value,
+    timeout: Duration,
+) -> Result<String> {
+    let fut = async {
+        let mut cmd = Command::new(&cfg.command);
+        cmd.args(&cfg.args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        for (k, v) in &cfg.env {
+            cmd.env(k, v);
+        }
+        let mut child = cmd
+            .spawn()
+            .with_context(|| format!("failed to spawn MCP server '{server_name}'"))?;
+        let mut stdin = child.stdin.take().context("missing stdin")?;
+        let stdout = child.stdout.take().context("missing stdout")?;
+        let mut reader = BufReader::new(stdout).lines();
+
+        let init_req = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {},
+                "clientInfo": { "name": "silicon-harness", "version": "0.1.0" }
+            }
+        });
+        stdin.write_all(format!("{init_req}\n").as_bytes()).await?;
+        stdin.flush().await?;
+
+        while let Some(line) = reader.next_line().await? {
+            if let Ok(v) = serde_json::from_str::<Value>(&line)
+                && v.get("id").and_then(Value::as_i64) == Some(1)
+            {
+                break;
+            }
+        }
+
+        let notif = json!({ "jsonrpc": "2.0", "method": "notifications/initialized" });
+        stdin.write_all(format!("{notif}\n").as_bytes()).await?;
+
+        let call_req = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": original_tool_name,
+                "arguments": arguments
+            }
+        });
+        stdin.write_all(format!("{call_req}\n").as_bytes()).await?;
+        stdin.flush().await?;
+
+        let mut output_text = String::new();
+        while let Some(line) = reader.next_line().await? {
+            if let Ok(v) = serde_json::from_str::<Value>(&line)
+                && v.get("id").and_then(Value::as_i64) == Some(2)
+            {
+                if let Some(err) = v.get("error") {
+                    let _ = child.kill().await;
+                    bail!("MCP error from {server_name}__{original_tool_name}: {err}");
+                }
+                if let Some(result) = v.get("result") {
+                    if let Some(items) = result.get("content").and_then(Value::as_array) {
+                        for item in items {
+                            if let Some(txt) = item.get("text").and_then(Value::as_str) {
+                                if !output_text.is_empty() {
+                                    output_text.push('\n');
+                                }
+                                output_text.push_str(txt);
+                            }
+                        }
+                    }
+                    if output_text.is_empty() {
+                        output_text = serde_json::to_string_pretty(result).unwrap_or_default();
+                    }
+                }
+                break;
+            }
+        }
+        let _ = child.kill().await;
+        Ok::<String, anyhow::Error>(output_text)
+    };
+
+    tokio::time::timeout(timeout, fut)
+        .await
+        .map_err(|_| anyhow::anyhow!("MCP tool call timed out after {}s", timeout.as_secs()))?
+}
+
+/// Live Phase-1 `Bm25Bridge3` Gateway backed by `~/.lmstudio/mcp.json` + SQLite FTS5.
+pub struct LiveMcpGateway {
+    servers: BTreeMap<String, McpServerConfig>,
+    index: Mutex<ToolCatalogIndex>,
+    pub summary: DiscoverySummary,
+}
+
+impl LiveMcpGateway {
+    pub async fn from_mcp_json(path: &Path, timeout: Duration) -> Result<Self> {
+        let cfg = load_mcp_json(path)?;
+        let (tools, summary) = discover_all_from_mcp_json(path, timeout).await?;
+        let index = ToolCatalogIndex::build(tools)?;
+        Ok(Self {
+            servers: cfg.mcp_servers,
+            index: Mutex::new(index),
+            summary,
+        })
+    }
+}
+
+impl ExternalToolBridge for LiveMcpGateway {
+    fn tool_specs(&self) -> Vec<ToolSpec> {
+        self.index
+            .lock()
+            .map(|idx| idx.bm25_bridge_specs())
+            .unwrap_or_default()
+    }
+
+    fn handles(&self, name: &str) -> bool {
+        matches!(name, "mcp_search" | "mcp_describe" | "mcp_call")
+    }
+
+    fn call<'a>(
+        &'a self,
+        name: &'a str,
+        args: Value,
+    ) -> Pin<Box<dyn Future<Output = Result<String>> + Send + 'a>> {
+        Box::pin(async move {
+            match name {
+                "mcp_search" => {
+                    let q = args["query"].as_str().unwrap_or("");
+                    let limit = args["limit"].as_u64().unwrap_or(6).min(15) as usize;
+                    let hits = self
+                        .index
+                        .lock()
+                        .map_err(|_| anyhow::anyhow!("index mutex poisoned"))?
+                        .search(q, limit)?;
+                    Ok(serde_json::to_string_pretty(&hits)?)
+                }
+                "mcp_describe" => {
+                    let tn = args["tool_name"].as_str().unwrap_or("");
+                    let guard = self
+                        .index
+                        .lock()
+                        .map_err(|_| anyhow::anyhow!("index mutex poisoned"))?;
+                    match guard.get(tn) {
+                        Some(t) => Ok(serde_json::to_string_pretty(t)?),
+                        None => bail!("Tool '{tn}' not found. Run mcp_search first."),
+                    }
+                }
+                "mcp_call" => {
+                    let tn = args["tool_name"].as_str().unwrap_or("");
+                    let raw_tool_args = args
+                        .get("arguments")
+                        .cloned()
+                        .unwrap_or_else(|| json!({}));
+
+                    let (server, orig, schema) = {
+                        let guard = self
+                            .index
+                            .lock()
+                            .map_err(|_| anyhow::anyhow!("index mutex poisoned"))?;
+                        let t = guard
+                            .get(tn)
+                            .with_context(|| format!("Unknown namespaced tool '{tn}'"))?;
+                        (t.server.clone(), t.original_name.clone(), t.parameters.clone())
+                    };
+                    let scfg = self
+                        .servers
+                        .get(&server)
+                        .with_context(|| format!("Missing server config for '{server}'"))?;
+                    let coerced = coerce_arguments(&raw_tool_args, &schema);
+                    let raw_out =
+                        call_stdio_tool(&server, scfg, &orig, coerced, Duration::from_secs(45))
+                            .await?;
+                    let capped: String = raw_out.chars().take(12_000).collect();
+                    Ok(wrap_untrusted_tool_result(tn, &capped))
+                }
+                other => bail!("Unsupported gateway tool '{other}'"),
+            }
+        })
     }
 }
 

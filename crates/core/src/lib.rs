@@ -1,8 +1,12 @@
+pub mod agent;
 pub mod contracts;
 pub mod edit;
 pub mod kv;
 pub mod llm;
 pub mod memory;
 pub mod safety;
+pub mod session;
 pub mod silicon;
+pub mod skills;
+pub mod tools;
 pub mod types;
