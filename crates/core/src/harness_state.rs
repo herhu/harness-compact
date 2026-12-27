@@ -15,7 +15,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-pub const HARNESS_VERSION: &str = "3.0.1";
+pub const HARNESS_VERSION: &str = "3.1.0";
 pub const HARNESS_PROTOCOL_VERSION: u32 = 3;
 
 const PINNED_GLOBAL_RULES_HEADER: &str = "[LEARNED GLOBAL RULES — ALWAYS FOLLOW]";
@@ -24,8 +24,11 @@ const PINNED_PLAN_HEADER_DRAFT: &str = "[PINNED IMPLEMENTATION PLAN — DRAFT / 
 const PINNED_PLAN_HEADER_APPROVED: &str = "[PINNED IMPLEMENTATION PLAN — APPROVED]";
 const MAX_INJECTED_RULES_CHARS: usize = 6_000;
 pub const MAX_SKILL_BYTES: u64 = 16_384;
+pub const MAX_SKILL_DESCRIPTION_CHARS: usize = 300;
 pub const MAX_PLAN_BYTES: usize = 65_536;
 pub const MAX_SKILLS_PER_SCOPE: usize = 50;
+pub const MAX_AUX_FILES_PER_DIR: usize = 32;
+pub const MAX_AUX_BYTES_PER_DIR: u64 = 131_072;
 pub const MAX_RULES_PER_SCOPE: usize = 100;
 const MAX_STATE_BYTES: u64 = 262_144;
 const PLAN_NATIVE_ALLOWLIST: &[&str] = &["sh_read", "sh_grep", "sh_skill", "sh_job"];
@@ -230,10 +233,30 @@ fn readonly_tool_re() -> &'static Regex {
 fn external_url_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        // Blocks BOTH dotless protocol-relative (`//localhost/admin`) AND any-scheme URLs with or without `//` (`urn:x`, `custom:payload`, `http://...`)
-        Regex::new(r#"(?i)(?:(?:^|[\s'"(\[<])//[^\s/]+|(?:\b[a-z][a-z0-9+.-]{1,15}://)|(?:(?:^|[\s'"(\[<])[a-z][a-z0-9+.-]{1,15}:[^\s]+))"#)
+        // Blocks ANY-length RFC 3986 URI scheme (1..infinity chars, with or without `//`,
+        // including embedded after `=`, `,`, `;`, quotes, brackets, whitespace, or start)
+        // AND protocol-relative hosts including dotless (`//localhost`, `x=//localhost`).
+        Regex::new(r#"(?i)(?:(?:^|[\s'"(\[{=,;:])//[^\s/]+|(?:^|[\s'"(\[{=,;])[a-z][a-z0-9+.-]*:(?://|[^\s'"<>\\]+))"#)
             .expect("valid external_url_re")
     })
+}
+
+fn strip_url_evasion_chars(input: &str) -> String {
+    input
+        .chars()
+        .filter(|c| {
+            !matches!(
+                *c,
+                '\x00'..='\x1F'
+                    | '\x7F'
+                    | '\u{00AD}'
+                    | '\u{200B}'..='\u{200F}'
+                    | '\u{202A}'..='\u{202E}'
+                    | '\u{2060}'..='\u{206F}'
+                    | '\u{FEFF}'
+            )
+        })
+        .collect()
 }
 
 fn decode_html_and_slashes(input: &str) -> String {
@@ -250,7 +273,7 @@ fn decode_html_and_slashes(input: &str) -> String {
 
 fn decode_fixpoint(input: &str) -> String {
     let mut cur = decode_html_and_slashes(input);
-    for _ in 0..5 {
+    for _ in 0..6 {
         let next = decode_html_and_slashes(&decode_percent_once(&cur));
         if next == cur {
             break;
@@ -258,6 +281,17 @@ fn decode_fixpoint(input: &str) -> String {
         cur = next;
     }
     cur
+}
+
+fn contains_external_url(raw: &str, decoded: &str) -> bool {
+    let re = external_url_re();
+    if re.is_match(raw) || re.is_match(decoded) {
+        return true;
+    }
+    let stripped_raw = strip_url_evasion_chars(raw);
+    let stripped_dec = decode_fixpoint(&strip_url_evasion_chars(decoded));
+    let stripped_dec2 = strip_url_evasion_chars(&stripped_dec);
+    re.is_match(&stripped_raw) || re.is_match(&stripped_dec) || re.is_match(&stripped_dec2)
 }
 
 pub fn detect_skill_injection(body: &str) -> Option<String> {
@@ -521,7 +555,7 @@ pub fn evaluate_plan_tool_call_guard_with_context(
                 )),
             };
         }
-        if external_url_re().is_match(val) || external_url_re().is_match(&decoded) {
+        if contains_external_url(val, &decoded) {
             return PlanGuardVerdict {
                 allowed: false,
                 reason: Some(
@@ -884,6 +918,62 @@ pub fn save_learned_skill(
     save_learned_skill_scoped(data_dir, None, true, name, description, body)
 }
 
+fn assert_no_symlink_chain(base: &Path, target: &Path) -> anyhow::Result<()> {
+    let mut cur = base.to_path_buf();
+    if let Ok(meta) = fs::symlink_metadata(&cur)
+        && meta.file_type().is_symlink()
+    {
+        anyhow::bail!("Refusing symlinked base directory: {}", cur.display());
+    }
+    if let Ok(rel) = target.strip_prefix(base) {
+        for comp in rel.components() {
+            cur.push(comp);
+            if let Ok(meta) = fs::symlink_metadata(&cur)
+                && meta.file_type().is_symlink()
+            {
+                anyhow::bail!("Refusing symlinked path component: {}", cur.display());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn prune_aux_dir_quota(dir: &Path, suffix: &str) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut files: Vec<(PathBuf, std::time::SystemTime, u64)> = entries
+        .filter_map(Result::ok)
+        .filter_map(|e| {
+            let p = e.path();
+            let name = p.file_name()?.to_str()?;
+            if !name.ends_with(suffix) {
+                return None;
+            }
+            let meta = fs::symlink_metadata(&p).ok()?;
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return None;
+            }
+            Some((
+                p,
+                meta.modified().unwrap_or(std::time::UNIX_EPOCH),
+                meta.len(),
+            ))
+        })
+        .collect();
+    files.sort_by_key(|(_, m, _)| *m);
+    let mut total_bytes: u64 = files.iter().map(|(_, _, sz)| *sz).sum();
+    while files.len() > MAX_AUX_FILES_PER_DIR || total_bytes > MAX_AUX_BYTES_PER_DIR {
+        if let Some((oldest, _, sz)) = files.first().cloned() {
+            let _ = fs::remove_file(&oldest);
+            total_bytes = total_bytes.saturating_sub(sz);
+            files.remove(0);
+        } else {
+            break;
+        }
+    }
+}
+
 pub fn save_learned_skill_scoped(
     data_dir: &Path,
     scope_id: Option<&str>,
@@ -896,26 +986,26 @@ pub fn save_learned_skill_scoped(
         anyhow::bail!("Skill body exceeds quota ({} > {MAX_SKILL_BYTES} bytes)", body.len());
     }
     let skills_dir = skills_dir_for_scope(data_dir, scope_id, global);
+    assert_no_symlink_chain(data_dir, &skills_dir)?;
     fs::create_dir_all(&skills_dir)?;
     let slug = slugify(name, "skill");
 
     // Prompt-injection quarantine: suspicious skill bodies are isolated and never indexed
     if let Some(reason) = detect_skill_injection(body) {
         let qdir = skills_dir.join(".quarantine");
+        assert_no_symlink_chain(data_dir, &qdir)?;
         fs::create_dir_all(&qdir)?;
         let qpath = qdir.join(format!("{slug}.{}.quarantine.md", chrono::Utc::now().timestamp()));
+        assert_no_symlink_chain(data_dir, &qpath)?;
         write_file_atomic(&qpath, &format!("<!-- QUARANTINED: {reason} -->\n\n{body}\n"))?;
+        prune_aux_dir_quota(&qdir, ".quarantine.md");
         anyhow::bail!("Skill '{name}' quarantined ({reason}); saved to {}", qpath.display());
     }
 
     let file_path = skills_dir.join(format!("{slug}.md"));
 
     // Write-path symlink confinement: refuse to overwrite or backup a symlink target
-    if let Ok(meta) = fs::symlink_metadata(&file_path)
-        && meta.file_type().is_symlink()
-    {
-        anyhow::bail!("Refusing to write skill over symlink target: {}", file_path.display());
-    }
+    assert_no_symlink_chain(data_dir, &file_path)?;
     if !file_path.exists() {
         let existing_count = scan_skills_in_dir(&skills_dir).len();
         if existing_count >= MAX_SKILLS_PER_SCOPE {
@@ -926,16 +1016,19 @@ pub fn save_learned_skill_scoped(
     let mut backup_path = None;
     if file_path.exists() {
         let bak = skills_dir.join(format!("{slug}.{}.bak.md", chrono::Utc::now().timestamp()));
-        if let Ok(bmeta) = fs::symlink_metadata(&bak)
-            && bmeta.file_type().is_symlink()
-        {
-            anyhow::bail!("Refusing to write backup over symlink: {}", bak.display());
-        }
+        assert_no_symlink_chain(data_dir, &bak)?;
         let _ = fs::copy(&file_path, &bak);
+        prune_aux_dir_quota(&skills_dir, ".bak.md");
         backup_path = Some(bak);
     }
 
-    let clean_desc: String = description.split_whitespace().collect::<Vec<_>>().join(" ");
+    let clean_desc: String = description
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(MAX_SKILL_DESCRIPTION_CHARS)
+        .collect();
     let md = format!(
         "---\nname: {slug}\ndescription: {clean_desc}\n---\n\n{}\n",
         body.trim()
@@ -1389,26 +1482,34 @@ mod tests {
     proptest::proptest! {
         #[test]
         fn fuzz_any_url_scheme_and_protocol_relative_always_blocked(
-            scheme in "[a-z][a-z0-9]{2,8}",
+            scheme in "[a-z][a-z0-9+.-]{0,63}",
             host in "[a-z0-9]{2,10}\\.[a-z]{2,4}",
-            path_part in "[a-z0-9/_-]{1,20}"
+            path_part in "[a-z0-9/_-]{1,20}",
+            embed_prefix in proptest::sample::select(vec!["", " ", "x=", "[", "'", "\"", ",", ";"]),
+            evasion_char in proptest::sample::select(vec!["\t", "\n", "\r", "\u{200B}", "\u{FEFF}"])
         ) {
-            let url = format!("{scheme}://{host}/{path_part}");
             let ws = std::env::temp_dir();
-            let v1 = evaluate_plan_tool_call_guard_with_context("sh_read", &json!({"note": url}), Some(&ws), &[]);
+            let url = format!("{embed_prefix}{scheme}://{host}/{path_part}");
+            let v1 = evaluate_plan_tool_call_guard_with_context("sh_read", &json!({"unlisted_arg": url}), Some(&ws), &[]);
             proptest::prop_assert!(!v1.allowed);
 
-            let proto_rel = format!("//{host}/{path_part}");
+            let proto_rel = format!("{embed_prefix}//{host}/{path_part}");
             let v2 = evaluate_plan_tool_call_guard_with_context("sh_read", &json!({"note": proto_rel}), Some(&ws), &[]);
             proptest::prop_assert!(!v2.allowed);
 
-            let dotless_proto = format!("//intranet/{path_part}");
-            let v3 = evaluate_plan_tool_call_guard_with_context("sh_read", &json!({"note": dotless_proto}), Some(&ws), &[]);
+            let dotless_proto = format!("{embed_prefix}//localhost/{path_part}");
+            let v3 = evaluate_plan_tool_call_guard_with_context("sh_read", &json!({"custom_key": dotless_proto}), Some(&ws), &[]);
             proptest::prop_assert!(!v3.allowed);
 
-            let no_slash_scheme = format!("{scheme}:{path_part}");
+            let no_slash_scheme = format!("{embed_prefix}{scheme}:{path_part}");
             let v4 = evaluate_plan_tool_call_guard_with_context("sh_read", &json!({"note": no_slash_scheme}), Some(&ws), &[]);
             proptest::prop_assert!(!v4.allowed);
+
+            let mut evaded_scheme = scheme.clone();
+            evaded_scheme.insert_str(1, evasion_char);
+            let evaded_url = format!("{embed_prefix}{evaded_scheme}:{path_part}");
+            let v5 = evaluate_plan_tool_call_guard_with_context("sh_read", &json!({"extra": evaded_url}), Some(&ws), &[]);
+            proptest::prop_assert!(!v5.allowed);
         }
     }
 
