@@ -1,6 +1,6 @@
 # harness-compact (`silicon-harness`)
 
-A **pure-Rust, KV-cache-native, Rattle-contract-inspired** local AI agent harness, empirical benchmark suite, and 3-knob LM Studio Desktop UI plugin engineered specifically for **Apple Silicon 32 GB Unified Memory + LM Studio**.
+A **pure-Rust, KV-cache-native, Rattle-contract-inspired** local AI agent harness, empirical benchmark suite, persistent Tokio daemon (`--daemon`), and **MCP stdio server (`--mcp`)** powering both **LM Studio Desktop** ([`hernanhumana/silicon-harness`](https://github.com/herhu/silicon-harness)) and **LM Studio Bionic** on Apple Silicon.
 
 > **Read the Technical Paper:** [`docs/PAPER.md`](docs/PAPER.md) — *Silicon-Aware Harness Engineering: Empirical KV-Cache Physics, BM25 MCP Tool Deferral, and Zero-Stall Context Compaction on 32 GB Apple Silicon*  
 > **Raw Benchmark Scorecard:** [`results/scorecard.md`](results/scorecard.md)
@@ -23,38 +23,33 @@ A **pure-Rust, KV-cache-native, Rattle-contract-inspired** local AI agent harnes
 
 - `crates/core` — Rattle-style compile-time budget contracts (`TokenBudget`, `FrozenPrefix`, `BoundedPrompt`), Apple Silicon Zero-Swap Residency Governor, bit-perfect KV normalizer & auditor, live SSE streaming + Pi truncation guard + Hermes schema coercion, `HybridThreeTier` + KV-cached **Summarize-by-Append** + SQLite FTS5 LSM `LineageStore`, Pi-style JSONL Session Tree (`/tree`, `/fork`, `/rewind`), `agentskills.io` `SKILL.md` + `AGENTS.md` progressive disclosure, `FuzzyCascade` editor, immutable 12-pattern Hardline Safety Floor, and LM Studio `.conversation.json` importer/rescuer (`--import-lms`, `/rescue`, `/export`).
 - `crates/mcp-gateway` — Concurrent stdio MCP discoverer, collision-free `{server}__{tool}` namespacing, SQLite FTS5 `Bm25Bridge3` (`mcp_search` / `mcp_describe` / `mcp_call`), and **`PersistentMcpPool`** (keeps stateful servers like `radare2`/`rea` hot across calls).
-- `crates/tui` — Multi-mode `silicon-harness` binary:
+- `crates/tui` — Multi-mode `silicon-harness` binary (`v4.1.0`):
   - **60 FPS `ratatui` TUI** with live word-by-word streaming, `/` autocomplete palette, interactive `[y/a/n]` approval modal, and real-time Silicon KV/RAM/Swap HUD.
+  - **`--daemon`** — persistent Tokio `kqueue` NDJSON daemon (`op: "compact"`, parallel tool execution, Hippocampal SQLite FTS5 Sleep Memory) powering the **`hernanhumana/silicon-harness`** LM Studio Desktop plugin.
+  - **`--mcp`** — zero-overhead standard MCP stdio JSON-RPC 2.0 server exposing **8 KV-safe Rust tools** (`sh_memory_recall`, `sh_memory_record`, `sh_memory_list`, `sh_exec`, `sh_job`, `sh_read`, `sh_grep`, `sh_edit`, 16 KB head+tail output cap, live `~/.silicon-harness/live-hud.json` telemetry for `SiliconNotch`) for **LM Studio Bionic**, Claude Code, Codex, and Cursor.
   - **`--import-lms <chat.conversation.json>`** — rescues 100%-stuck LM Studio chats directly.
   - **`--acp`** — Agent Client Protocol stdio JSON-RPC server (Zed / JetBrains / meta-harnesses).
   - **`--serve 127.0.0.1:8787`** — OpenAI-compatible HTTP gateway (`/v1/chat/completions`, `/v1/compact`).
-  - **`--compact-stdin`** — sub-millisecond JSON compaction bridge powering the LM Studio Desktop UI plugin.
+  - **`--compact-stdin`** — one-shot JSON compaction bridge.
 - `crates/bench` — 5-part empirical ablation & conformance suite (`silicon-bench`).
-- `lmstudio-plugin/` — Ultra-thin, **3-knob, crash-free LM Studio Desktop UI plugin** (`herhu/silicon-compact`) backed by the compiled Rust binary, supporting `/compact`, `/compact --deep`, `/rescue`, and `/status` right inside LM Studio Desktop!
 - `docs/PAPER.md` — Full engineering paper with empirical tables and methodology.
 
 ---
 
 ## Quick Start
 
-### 1. Build & Verify (18 Tests + Strict Clippy)
+### 1. Build & Verify (38 Tests + Strict Clippy)
 ```bash
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
-cargo build --release --workspace
+cargo build --release --bin silicon-harness
 ```
 
-### 2. Use Directly Inside LM Studio Desktop UI (`lmstudio-plugin/`)
-```bash
-cd lmstudio-plugin
-npm install
-lms dev
-```
-Then enable **`herhu/silicon-compact`** in LM Studio's Plugins sidebar (only 3 knobs: `Auto-compact`, `Trigger %`, `Keep recent tokens`). Inside any LM Studio chat—even one stuck at `100.0%`—type:
-- `/compact` (instant 1 ms Tier-1 tool-output prune)
-- `/compact --deep` (KV-cached Summarize-by-Append)
-- `/rescue` (writes a brand-new ~5% context-ring continuation chat right into `~/.lmstudio/conversations/`!)
-- `/status`
+### 2. Power LM Studio Desktop (`hernanhumana/silicon-harness`)
+Once built at `~/projects/harness-compact/target/release/silicon-harness`, the **`hernanhumana/silicon-harness`** LM Studio plugin auto-discovers it automatically (or set `SILICON_HARNESS_BIN=/path/to/silicon-harness`).
+
+### 3. Power LM Studio Bionic / Any MCP Client (`--mcp`)
+Run `./target/release/silicon-harness --mcp` (or `bash ~/projects/silicon-harness/scripts/install-bionic-mcp.sh` to register it in Bionic's `extensions/plugins/mcp/silicon-harness/`). Both LM Studio Desktop and Bionic share `~/.silicon-harness/memory.sqlite` and update `~/.silicon-harness/live-hud.json` for `SiliconNotch.app`.
 
 ### 3. Launch the 60 FPS Standalone Rust TUI (or Rescue a 100%-Stuck Chat)
 ```bash
