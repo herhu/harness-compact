@@ -36,7 +36,8 @@ fn update_live_hud(
     status_line: &str,
     memories_consolidated: Option<u64>,
 ) {
-    let hud_path = data_dir.join("live-hud.json");
+    // Isolated file so Bionic MCP calls NEVER contend with LM Studio's live-hud.json
+    let hud_path = data_dir.join("live-hud-bionic.json");
     let mut obj = std::fs::read_to_string(&hud_path)
         .ok()
         .and_then(|s| serde_json::from_str::<serde_json::Map<String, Value>>(&s).ok())
@@ -64,7 +65,7 @@ fn update_live_hud(
         && let Ok(serialized) = serde_json::to_string(&obj)
     {
         let tmp = data_dir.join(format!(
-            "live-hud.json.tmp-{}-{}",
+            "live-hud-bionic.json.tmp-{}-{}",
             std::process::id(),
             now_ms
         ));
@@ -568,8 +569,9 @@ mod tests {
         let text = recall["result"]["content"][0]["text"].as_str().unwrap();
         assert!(text.contains("pnpm test"));
 
-        // Verify live-hud.json was updated cleanly
-        assert!(tmp.join("live-hud.json").exists());
+        // Verify isolated live-hud-bionic.json was updated cleanly (never overwrites LM Studio live-hud.json)
+        assert!(tmp.join("live-hud-bionic.json").exists());
+        assert!(!tmp.join("live-hud.json").exists());
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }
