@@ -82,6 +82,10 @@ struct Cli {
     #[arg(long, default_value_t = false)]
     harness_rpc: bool,
 
+    /// Run persistent Tokio kqueue multi-threaded NDJSON daemon for parallel tool execution
+    #[arg(long, default_value_t = false)]
+    daemon: bool,
+
     /// Compaction knob 1: auto-compact enabled
     #[arg(long, default_value_t = true)]
     auto_compact: bool,
@@ -251,6 +255,9 @@ async fn main() -> Result<()> {
     }
     if cli.harness_rpc {
         return bridge::run_harness_rpc_bridge();
+    }
+    if cli.daemon {
+        return bridge::run_harness_daemon().await;
     }
 
     let cwd = std::env::current_dir()?;

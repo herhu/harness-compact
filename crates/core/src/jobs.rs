@@ -11,10 +11,9 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom};
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 const DEFAULT_WAIT_MS: u64 = 20_000;
 const MAX_WAIT_MS: u64 = 45_000;
@@ -105,6 +104,25 @@ pub fn exec_with_auto_background(
     wait_ms: Option<u64>,
     extra_env: Option<&serde_json::Map<String, serde_json::Value>>,
 ) -> Result<ExecOutcome> {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    rt.block_on(exec_with_auto_background_async(
+        data_dir, command, cwd, wait_ms, extra_env, false,
+    ))
+}
+
+/// Async event-driven executor powered by `tokio::process::Command` (`kqueue` `EVFILT_PROC` on macOS).
+/// Wakes up in microseconds on process exit with zero polling sleep, and uses `zsh -c` by default
+/// (or `zsh -lc` when `login_shell == true`).
+pub async fn exec_with_auto_background_async(
+    data_dir: &Path,
+    command: &str,
+    cwd: &Path,
+    wait_ms: Option<u64>,
+    extra_env: Option<&serde_json::Map<String, serde_json::Value>>,
+    login_shell: bool,
+) -> Result<ExecOutcome> {
     if let Err(reason) = check_hardline_floor(command) {
         bail!("{reason}");
     }
@@ -134,14 +152,13 @@ pub fn exec_with_auto_background(
         .with_context(|| format!("failed to open log {}", log_path.display()))?;
     let log_err = log_out.try_clone()?;
 
-    // Run inside a subshell that writes the final exit status atomically to exit_path.
     let wrapped_cmd = format!(
         "{{ {command} ; }}; __ec=$?; printf '%s\\n' \"$__ec\" > '{}'",
         exit_path.display().to_string().replace('\'', "'\\''")
     );
 
-    let mut cmd = Command::new("zsh");
-    cmd.arg("-lc")
+    let mut cmd = tokio::process::Command::new("zsh");
+    cmd.arg(if login_shell { "-lc" } else { "-c" })
         .arg(&wrapped_cmd)
         .current_dir(cwd)
         .stdin(Stdio::null())
@@ -158,7 +175,7 @@ pub fn exec_with_auto_background(
     }
 
     let mut child = cmd.spawn().context("failed to spawn zsh process group")?;
-    let pid = child.id();
+    let pid = child.id().unwrap_or(0);
 
     let rec = JobRecord {
         job_id: job_id.clone(),
@@ -172,19 +189,11 @@ pub fn exec_with_auto_background(
     fs::write(&meta_path, serde_json::to_string_pretty(&rec)?)?;
 
     let budget = Duration::from_millis(wait_ms.unwrap_or(DEFAULT_WAIT_MS).clamp(1_000, MAX_WAIT_MS));
-    let start = Instant::now();
-    let mut finished_code: Option<i32> = None;
-
-    loop {
-        if let Ok(Some(status)) = child.try_wait() {
-            finished_code = status.code().or_else(|| read_exit_code(&exit_path)).or(Some(0));
-            break;
-        }
-        if start.elapsed() >= budget {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(40));
-    }
+    let finished_code: Option<i32> = match tokio::time::timeout(budget, child.wait()).await {
+        Ok(Ok(status)) => status.code().or_else(|| read_exit_code(&exit_path)).or(Some(0)),
+        Ok(Err(_)) => read_exit_code(&exit_path).or(Some(1)),
+        Err(_) => None, // Timed out waiting inline -> stays alive in background PGID
+    };
 
     let raw_tail = read_log_tail(&log_path, INLINE_OUTPUT_CAP);
     let safe_tail = wrap_untrusted_tool_result("sh_exec", &raw_tail);
