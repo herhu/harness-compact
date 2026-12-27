@@ -50,8 +50,21 @@ fn logs_dir(data_dir: &Path) -> PathBuf {
     data_dir.join("logs")
 }
 
+fn resolve_bin<'a>(candidates: &[&'a str], fallback: &'a str) -> &'a str {
+    candidates
+        .iter()
+        .copied()
+        .find(|p| Path::new(p).exists())
+        .unwrap_or(fallback)
+}
+
+fn resolve_shell() -> &'static str {
+    resolve_bin(&["/bin/zsh", "/bin/bash", "/bin/sh"], "/bin/sh")
+}
+
 fn is_pid_alive(pid: u32) -> bool {
-    let Ok(out) = Command::new("/bin/ps")
+    let ps = resolve_bin(&["/bin/ps", "/usr/bin/ps"], "ps");
+    let Ok(out) = Command::new(ps)
         .args(["-o", "state=", "-p", &pid.to_string()])
         .output()
     else {
@@ -157,8 +170,14 @@ pub async fn exec_with_auto_background_async(
         exit_path.display().to_string().replace('\'', "'\\''")
     );
 
-    let mut cmd = tokio::process::Command::new("zsh");
-    cmd.arg(if login_shell { "-lc" } else { "-c" })
+    let shell = resolve_shell();
+    let mut cmd = tokio::process::Command::new(shell);
+    let flag = if login_shell && shell != "/bin/sh" {
+        "-lc"
+    } else {
+        "-c"
+    };
+    cmd.arg(flag)
         .arg(&wrapped_cmd)
         .current_dir(cwd)
         .stdin(Stdio::null())
@@ -174,7 +193,9 @@ pub async fn exec_with_auto_background_async(
         }
     }
 
-    let mut child = cmd.spawn().context("failed to spawn zsh process group")?;
+    let mut child = cmd
+        .spawn()
+        .with_context(|| format!("failed to spawn {shell} process group"))?;
     let pid = child.id().unwrap_or(0);
 
     let rec = JobRecord {
@@ -281,7 +302,8 @@ pub fn job_kill(data_dir: &Path, job_id: &str) -> Result<serde_json::Value> {
     let rec: JobRecord = serde_json::from_str(&raw)?;
     let pgid_arg = format!("-{}", rec.pid);
 
-    let _ = Command::new("/bin/kill")
+    let kill_bin = resolve_bin(&["/bin/kill", "/usr/bin/kill"], "kill");
+    let _ = Command::new(kill_bin)
         .args(["-TERM", &pgid_arg])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -289,11 +311,12 @@ pub fn job_kill(data_dir: &Path, job_id: &str) -> Result<serde_json::Value> {
 
     std::thread::sleep(Duration::from_millis(250));
     if is_pid_alive(rec.pid) {
-        let _ = Command::new("/bin/kill")
+        let _ = Command::new(kill_bin)
             .args(["-KILL", &pgid_arg])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status();
+        std::thread::sleep(Duration::from_millis(50));
     }
 
     Ok(serde_json::json!({
