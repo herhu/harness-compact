@@ -476,7 +476,7 @@ pub enum HarnessRpcRequest {
         limit: Option<usize>,
     },
     MemoryForget {
-        id: i64,
+        memory_id: i64,
     },
     MemoryClear {
         #[serde(default)]
@@ -855,10 +855,10 @@ fn execute_sync_rpc(data_dir: &Path, req: HarnessRpcRequest) -> Result<serde_jso
             )?;
             serde_json::to_value(res)?
         }
-        HarnessRpcRequest::MemoryForget { id } => {
+        HarnessRpcRequest::MemoryForget { memory_id } => {
             let store = HippocampusStore::open_default(data_dir)?;
-            let removed = store.forget_memory(id)?;
-            serde_json::json!({ "removed": removed, "id": id })
+            let removed = store.forget_memory(memory_id)?;
+            serde_json::json!({ "removed": removed, "memoryId": memory_id })
         }
         HarnessRpcRequest::MemoryClear { scope_id } => {
             let store = HippocampusStore::open_default(data_dir)?;
