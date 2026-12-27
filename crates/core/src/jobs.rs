@@ -208,13 +208,7 @@ pub async fn exec_with_auto_background_async(
     impl Drop for CancelPgidGuard {
         fn drop(&mut self) {
             if self.armed && self.pid > 0 {
-                let pgid_arg = format!("-{}", self.pid);
-                let kill_bin = resolve_bin(&["/bin/kill", "/usr/bin/kill"], "kill");
-                let _ = Command::new(kill_bin)
-                    .args(["-KILL", &pgid_arg])
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status();
+                send_signal_to_pgid(self.pid, "KILL");
             }
         }
     }
@@ -320,28 +314,44 @@ pub fn job_list(data_dir: &Path) -> Vec<serde_json::Value> {
         .collect()
 }
 
+fn send_signal_to_pgid(pid: u32, sig: &str) {
+    let kill_bin = resolve_bin(&["/bin/kill", "/usr/bin/kill"], "kill");
+    let pgid_arg = format!("-{pid}");
+    let pid_arg = pid.to_string();
+    #[cfg(target_os = "linux")]
+    let pgid_args = ["-s", sig, "--", pgid_arg.as_str()];
+    #[cfg(not(target_os = "linux"))]
+    let pgid_args = ["-s", sig, pgid_arg.as_str()];
+
+    let _ = Command::new(kill_bin)
+        .args(pgid_args)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    let _ = Command::new(kill_bin)
+        .args(["-s", sig, &pid_arg])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
 pub fn job_kill(data_dir: &Path, job_id: &str) -> Result<serde_json::Value> {
     let meta_path = jobs_dir(data_dir).join(format!("{job_id}.json"));
     let raw = fs::read_to_string(&meta_path)
         .with_context(|| format!("Unknown job_id '{job_id}'"))?;
     let rec: JobRecord = serde_json::from_str(&raw)?;
-    let pgid_arg = format!("-{}", rec.pid);
 
-    let kill_bin = resolve_bin(&["/bin/kill", "/usr/bin/kill"], "kill");
-    let _ = Command::new(kill_bin)
-        .args(["-TERM", &pgid_arg])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
+    send_signal_to_pgid(rec.pid, "TERM");
 
     std::thread::sleep(Duration::from_millis(250));
     if is_pid_alive(rec.pid) {
-        let _ = Command::new(kill_bin)
-            .args(["-KILL", &pgid_arg])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-        std::thread::sleep(Duration::from_millis(50));
+        send_signal_to_pgid(rec.pid, "KILL");
+        for _ in 0..6 {
+            std::thread::sleep(Duration::from_millis(50));
+            if !is_pid_alive(rec.pid) {
+                break;
+            }
+        }
     }
 
     Ok(serde_json::json!({
