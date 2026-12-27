@@ -92,16 +92,9 @@ pub struct PluginCompactResponse {
     pub rescued_conversation_path: Option<String>,
 }
 
-/// Ultra-fast JSON stdin/stdout bridge invoked directly by the thin LM Studio Desktop UI plugin!
-/// - Normalizes KV prefix & strips `<think>` on every call (~0.2 ms)
-/// - Runs `HybridThreeTier` (`1 ms` Tier-1 SoftToolPrune -> Tier-2 Summarize-by-Append -> Tier-3 Emergency Seal)
-/// - Archives verbatim history into `~/.harness-compact/lineage.sqlite`
-/// - Optionally writes a fresh ~5% context-ring `.conversation.json` straight into `~/.lmstudio/conversations/`!
-pub async fn run_compact_stdin_bridge() -> Result<()> {
-    let mut raw = String::new();
-    std::io::stdin().read_to_string(&mut raw)?;
-    let req: PluginCompactRequest = serde_json::from_str(&raw)?;
-
+/// Shared async HybridThreeTier compaction kernel used by BOTH `--compact-stdin`
+/// and the warm persistent Tokio daemon (`op: "compact"`, ~0.15 ms round-trip).
+pub async fn execute_compact_request(req: PluginCompactRequest) -> Result<PluginCompactResponse> {
     let raw_msgs = if req.apply_harness_prefix {
         compose_frozen_prefix_messages_scoped(
             &default_data_dir(),
@@ -124,16 +117,14 @@ pub async fn run_compact_stdin_bridge() -> Result<()> {
         || tokens_before > budget.usable_message_limit();
 
     if !needs_compaction {
-        let resp = PluginCompactResponse {
+        return Ok(PluginCompactResponse {
             compacted: false,
             messages: normalized,
             tokens_before,
             tokens_after: tokens_before,
             report: None,
             rescued_conversation_path: None,
-        };
-        println!("{}", serde_json::to_string(&resp)?);
-        return Ok(());
+        });
     }
 
     let data_dir = default_data_dir();
@@ -252,14 +243,22 @@ pub async fn run_compact_stdin_bridge() -> Result<()> {
         }
     }
 
-    let resp = PluginCompactResponse {
+    Ok(PluginCompactResponse {
         compacted: true,
         messages: final_msgs,
         tokens_before,
         tokens_after,
         report: Some(report),
         rescued_conversation_path,
-    };
+    })
+}
+
+/// CLI stdin/stdout bridge for one-shot compaction (`silicon-harness --compact-stdin`).
+pub async fn run_compact_stdin_bridge() -> Result<()> {
+    let mut raw = String::new();
+    std::io::stdin().read_to_string(&mut raw)?;
+    let req: PluginCompactRequest = serde_json::from_str(&raw)?;
+    let resp = execute_compact_request(req).await?;
     println!("{}", serde_json::to_string(&resp)?);
     Ok(())
 }
@@ -268,6 +267,7 @@ pub async fn run_compact_stdin_bridge() -> Result<()> {
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum HarnessRpcRequest {
     Ping,
+    Compact(Box<PluginCompactRequest>),
     Cancel {
         target_id: String,
     },
@@ -434,6 +434,9 @@ fn execute_sync_rpc(data_dir: &Path, req: HarnessRpcRequest) -> Result<serde_jso
             "protocol": HARNESS_PROTOCOL_VERSION,
             "dataDir": data_dir.display().to_string(),
         }),
+        HarnessRpcRequest::Compact(_) => {
+            anyhow::bail!("op='compact' is handled asynchronously by --daemon")
+        }
         HarnessRpcRequest::Cancel { target_id } => serde_json::json!({
             "cancelled": false,
             "targetId": target_id,
@@ -828,6 +831,10 @@ pub async fn run_harness_daemon() -> Result<()> {
         let join_handle = tokio::spawn(async move {
             let id = env.id;
             let outcome: Result<serde_json::Value> = match env.req {
+                HarnessRpcRequest::Compact(req) => match execute_compact_request(*req).await {
+                    Ok(resp) => serde_json::to_value(resp).map_err(Into::into),
+                    Err(e) => Err(e),
+                },
                 HarnessRpcRequest::ToolExec {
                     command,
                     cwd,

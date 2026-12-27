@@ -15,8 +15,8 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-pub const HARNESS_VERSION: &str = "3.1.0";
-pub const HARNESS_PROTOCOL_VERSION: u32 = 3;
+pub const HARNESS_VERSION: &str = "4.0.0";
+pub const HARNESS_PROTOCOL_VERSION: u32 = 4;
 
 const PINNED_GLOBAL_RULES_HEADER: &str = "[LEARNED GLOBAL RULES — ALWAYS FOLLOW]";
 const PINNED_SCOPED_RULES_HEADER: &str = "[LEARNED PROJECT/CHAT RULES — ALWAYS FOLLOW]";
