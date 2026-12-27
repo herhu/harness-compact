@@ -1,19 +1,25 @@
-//! Rattle-inspired Pure Rust contracts for:
-//! - Read-only `/plan` mode + fail-closed tool gating + Markdown persistence
-//! - Cross-session `/learn` Rules & Skills memory + review-before-save proposals
-//! - BitPerfectStatic Frozen Prefix composition (Rules -> Plan -> Conversation)
-//! - Device-disconnect detection & MCP JSON result formatting
+//! Rattle-inspired Pure Rust contracts (v2.0):
+//! - Unified state root (`~/.silicon-harness` or `SILICON_HARNESS_HOME`) with non-destructive migration
+//! - Per-chat scoped `/plan` + fail-closed static & argument-aware runtime tool gating
+//! - Scoped + explicit global `/learn` Rules & Skills memory + line-preserving rules + `.bak` backups
+//! - BitPerfectStatic Frozen Prefix composition (Global Rules -> Scoped Rules -> Pinned Plan -> Conversation)
+//! - Confined `read_learned_skill` + MCP JSON UI formatter
 
 use crate::types::{Message, Role};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashSet;
-use std::fs;
+use std::fs::{self, File};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-const PINNED_RULES_HEADER: &str = "[LEARNED PERMANENT RULES — ALWAYS FOLLOW]";
+pub const HARNESS_VERSION: &str = "2.0.0";
+pub const HARNESS_PROTOCOL_VERSION: u32 = 2;
+
+const PINNED_GLOBAL_RULES_HEADER: &str = "[LEARNED GLOBAL RULES — ALWAYS FOLLOW]";
+const PINNED_SCOPED_RULES_HEADER: &str = "[LEARNED PROJECT/CHAT RULES — ALWAYS FOLLOW]";
 const PINNED_PLAN_HEADER_DRAFT: &str = "[PINNED IMPLEMENTATION PLAN — DRAFT / READ-ONLY MODE]";
 const PINNED_PLAN_HEADER_APPROVED: &str = "[PINNED IMPLEMENTATION PLAN — APPROVED]";
 const MAX_INJECTED_RULES_CHARS: usize = 6_000;
@@ -35,6 +41,12 @@ pub struct PlanRecord {
     pub file_path: String,
     pub created_at: String,
     pub updated_at: String,
+    #[serde(default = "default_scope_str")]
+    pub scope_id: String,
+}
+
+fn default_scope_str() -> String {
+    "default".to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -63,17 +75,113 @@ pub struct PendingLearnProposal {
     pub raw_markdown: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlanGuardVerdict {
+    pub allowed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// Unified single source of truth (`SILICON_HARNESS_HOME` or `~/.silicon-harness`).
+/// Automatically migrates legacy `~/.harness-compact/{plans,memory}` once non-destructively.
 pub fn default_data_dir() -> PathBuf {
-    std::env::var("HOME")
+    if let Ok(override_dir) = std::env::var("SILICON_HARNESS_HOME")
+        && !override_dir.trim().is_empty()
+    {
+        return PathBuf::from(override_dir);
+    }
+    let home = std::env::var("HOME")
         .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from("."))
-        .join(".harness-compact")
+        .unwrap_or_else(|_| PathBuf::from("."));
+    let unified = home.join(".silicon-harness");
+    let legacy = home.join(".harness-compact");
+    migrate_legacy_if_needed(&legacy, &unified);
+    unified
+}
+
+fn migrate_legacy_if_needed(legacy: &Path, unified: &Path) {
+    let sentinel = unified.join(".migrated-from-legacy");
+    if sentinel.exists() || !legacy.exists() {
+        return;
+    }
+    let _ = fs::create_dir_all(unified);
+    for sub in ["plans", "memory"] {
+        let src = legacy.join(sub);
+        let dst = unified.join(sub);
+        if src.is_dir() && !dst.exists() {
+            let _ = copy_dir_recursive(&src, &dst);
+        }
+    }
+    let _ = fs::write(sentinel, "migrated\n");
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(dst)?;
+    for entry in fs::read_dir(src)?.flatten() {
+        let ty = entry.file_type()?;
+        let dst_path = dst.join(entry.file_name());
+        if ty.is_dir() {
+            copy_dir_recursive(&entry.path(), &dst_path)?;
+        } else if ty.is_file() && !dst_path.exists() {
+            fs::copy(entry.path(), dst_path)?;
+        }
+    }
+    Ok(())
+}
+
+/// Crash-safe atomic write with `sync_all()` + rename.
+pub fn write_file_atomic(target: &Path, content: &str) -> anyhow::Result<()> {
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp_name = format!(
+        ".tmp-{}-{}-{}",
+        std::process::id(),
+        chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0),
+        &uuid::Uuid::new_v4().simple().to_string()[..6]
+    );
+    let tmp_path = target.with_file_name(tmp_name);
+    {
+        let mut f = File::create(&tmp_path)?;
+        f.write_all(content.as_bytes())?;
+        f.sync_all()?;
+    }
+    fs::rename(&tmp_path, target)?;
+    Ok(())
+}
+
+fn sanitize_scope_id(scope: Option<&str>) -> String {
+    let raw = scope.unwrap_or("default").trim();
+    if raw.is_empty() {
+        return "default".to_string();
+    }
+    let clean: String = raw
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(40)
+        .collect();
+    if clean.is_empty() {
+        "default".to_string()
+    } else {
+        clean
+    }
+}
+
+fn is_confined_to_dir(target: &Path, base: &Path) -> bool {
+    let Ok(canon_base) = fs::canonicalize(base) else {
+        return false;
+    };
+    let Ok(canon_target) = fs::canonicalize(target) else {
+        return false;
+    };
+    canon_target.starts_with(&canon_base)
 }
 
 fn mutating_tool_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"(?i)(?:^|[_.\-/])(exec|execute|bash|shell|terminal|run|cmd|command|write|edit|patch|delete|remove|rm|create|update|insert|drop|push|commit|deploy|install|uninstall|kill|stop|start|send|post|put|mutate|modify|apply|move|rename|mkdir|chmod|chown|set|add|trash|archive|upload|reset|format|eval|eval_js|click|type|submit|reboot|power)(?:$|[_.\-/])")
+        Regex::new(r"(?i)(?:^|[_.\-/])(exec|execute|bash|shell|terminal|run|cmd|command|write|edit|patch|delete|remove|rm|create|update|insert|drop|push|commit|deploy|install|uninstall|kill|stop|start|send|post|put|mutate|modify|apply|move|rename|mkdir|chmod|chown|set|add|trash|archive|upload|reset|format|eval|eval_js|click|type|submit|reboot|power|url|web|http|https|curl|wget|net|socket|dns|webhook|api|request|browser|navigate|download|fetch|query|lookup)(?:$|[_.\-/])")
             .expect("valid mutating_tool_re")
     })
 }
@@ -81,8 +189,21 @@ fn mutating_tool_re() -> &'static Regex {
 fn readonly_tool_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"(?i)(?:^|[_.\-/])(read|get|list|ls|find|search|grep|glob|job|inspect|view|show|cat|stat|info|status|describe|analyze|disassemble|decompile|xref|xrefs|strings|symbols|functions|sections|headers|check|verify|diff|log|logs|decode|count|tree|outline|schema|version|help|dump|peek|ps)(?:$|[_.\-/])")
+        Regex::new(r"(?i)(?:^|[_.\-/])(read|get|list|ls|find|search|grep|glob|job|skill|inspect|view|show|cat|stat|info|status|describe|analyze|disassemble|decompile|xref|xrefs|strings|symbols|functions|sections|headers|check|verify|diff|log|logs|decode|count|tree|outline|schema|version|help|dump|peek|ps)(?:$|[_.\-/])")
             .expect("valid readonly_tool_re")
+    })
+}
+
+fn external_url_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?i)\bhttps?://").expect("valid external_url_re"))
+}
+
+fn sensitive_path_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)(?:^|[/\\])(\.env(?:\.[^/\\]+)?|\.ssh[/\\]?|id_rsa|id_ed25519|\.aws[/\\]credentials|\.lmstudio[/\\]credentials|\.npmrc|\.netrc|\.pypirc|secrets?\.ya?ml|credentials\.json)(?:$|[/\\])")
+            .expect("valid sensitive_path_re")
     })
 }
 
@@ -99,8 +220,8 @@ fn normalize_camel_boundaries(name: &str) -> String {
     out
 }
 
-/// Fail-closed read-only tool gate for `/plan` mode:
-/// A tool is allowed ONLY if it matches the read-only allowlist AND does NOT match the mutating denylist.
+/// Layer 1 (Static): Fail-closed read-only tool filter for `/plan` mode.
+/// Blocks all mutating, shell, network-egress, and unrecognized tool names.
 pub fn filter_read_only_tool_names(tool_names: &[String]) -> (Vec<String>, Vec<String>) {
     let mut allowed = Vec::new();
     let mut blocked = Vec::new();
@@ -115,6 +236,83 @@ pub fn filter_read_only_tool_names(tool_names: &[String]) -> (Vec<String>, Vec<S
         }
     }
     (allowed, blocked)
+}
+
+fn collect_string_values<'a>(val: &'a Value, out: &mut Vec<&'a str>) {
+    match val {
+        Value::String(s) => out.push(s.as_str()),
+        Value::Array(arr) => {
+            for v in arr {
+                collect_string_values(v, out);
+            }
+        }
+        Value::Object(map) => {
+            for v in map.values() {
+                collect_string_values(v, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Layer 2 (Runtime Argument-Aware): Inspects both tool name AND call arguments in `/plan` mode.
+/// - Re-verifies static read-only gate
+/// - Blocks `sh_job` unless `action` is strictly `list`, `status`, or `tail` (blocks `kill`)
+/// - Blocks external `http://` / `https://` URLs in arguments (prevents network egress)
+/// - Blocks reading sensitive credential/secret file paths (`.env`, `.ssh/`, `.aws/credentials`, etc.)
+pub fn evaluate_plan_tool_call_guard(tool_name: &str, args: &Value) -> PlanGuardVerdict {
+    let (allowed_names, _) = filter_read_only_tool_names(&[tool_name.to_string()]);
+    if allowed_names.is_empty() {
+        return PlanGuardVerdict {
+            allowed: false,
+            reason: Some(format!(
+                "PLAN MODE: tool '{tool_name}' is blocked (not a verified local read-only tool)."
+            )),
+        };
+    }
+
+    if tool_name == "sh_job" {
+        let action = args
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_lowercase();
+        if !matches!(action.as_str(), "list" | "status" | "tail") {
+            return PlanGuardVerdict {
+                allowed: false,
+                reason: Some(format!(
+                    "PLAN MODE: sh_job(action='{action}') is blocked. Only list/status/tail are allowed."
+                )),
+            };
+        }
+    }
+
+    let mut strs = Vec::new();
+    collect_string_values(args, &mut strs);
+    for s in strs {
+        if external_url_re().is_match(s) {
+            return PlanGuardVerdict {
+                allowed: false,
+                reason: Some(
+                    "PLAN MODE: external URL argument blocked to prevent network egress."
+                        .to_string(),
+                ),
+            };
+        }
+        if sensitive_path_re().is_match(s) {
+            return PlanGuardVerdict {
+                allowed: false,
+                reason: Some(format!(
+                    "PLAN MODE: accessing sensitive credential/secret path '{s}' is blocked."
+                )),
+            };
+        }
+    }
+
+    PlanGuardVerdict {
+        allowed: true,
+        reason: None,
+    }
 }
 
 fn slugify(text: &str, fallback: &str) -> String {
@@ -140,12 +338,28 @@ fn slugify(text: &str, fallback: &str) -> String {
     }
 }
 
+fn scoped_plan_dir(data_dir: &Path, scope_id: Option<&str>) -> PathBuf {
+    let sid = sanitize_scope_id(scope_id);
+    if sid == "default" {
+        data_dir.join("plans")
+    } else {
+        data_dir.join("scopes").join(sid).join("plans")
+    }
+}
+
 pub fn load_active_plan(data_dir: &Path) -> Option<PlanRecord> {
-    let active_file = data_dir.join("plans").join("active-plan.json");
+    load_active_plan_scoped(data_dir, None)
+}
+
+pub fn load_active_plan_scoped(data_dir: &Path, scope_id: Option<&str>) -> Option<PlanRecord> {
+    let pdir = scoped_plan_dir(data_dir, scope_id);
+    let active_file = pdir.join("active-plan.json");
     let raw = fs::read_to_string(active_file).ok()?;
     let mut rec: PlanRecord = serde_json::from_str(&raw).ok()?;
+    let fp = PathBuf::from(&rec.file_path);
     if !rec.file_path.is_empty()
-        && let Ok(disk_md) = fs::read_to_string(&rec.file_path)
+        && is_confined_to_dir(&fp, &pdir)
+        && let Ok(disk_md) = fs::read_to_string(&fp)
     {
         let trimmed = disk_md.trim();
         if !trimmed.is_empty() {
@@ -161,9 +375,20 @@ pub fn save_active_plan(
     markdown: &str,
     status: PlanStatus,
 ) -> anyhow::Result<PlanRecord> {
-    let plans_dir = data_dir.join("plans");
+    save_active_plan_scoped(data_dir, None, goal, markdown, status)
+}
+
+pub fn save_active_plan_scoped(
+    data_dir: &Path,
+    scope_id: Option<&str>,
+    goal: &str,
+    markdown: &str,
+    status: PlanStatus,
+) -> anyhow::Result<PlanRecord> {
+    let sid = sanitize_scope_id(scope_id);
+    let plans_dir = scoped_plan_dir(data_dir, Some(&sid));
     fs::create_dir_all(&plans_dir)?;
-    let existing = load_active_plan(data_dir);
+    let existing = load_active_plan_scoped(data_dir, Some(&sid));
     let now_iso = chrono::Utc::now().to_rfc3339();
     let now_ms = chrono::Utc::now().timestamp_millis();
 
@@ -180,7 +405,7 @@ pub fn save_active_plan(
     };
 
     let clean_md = markdown.trim().to_string();
-    fs::write(&file_path, format!("{clean_md}\n"))?;
+    write_file_atomic(Path::new(&file_path), &format!("{clean_md}\n"))?;
 
     let rec = PlanRecord {
         id,
@@ -194,28 +419,37 @@ pub fn save_active_plan(
             now_iso.clone()
         },
         updated_at: now_iso,
+        scope_id: sid,
     };
-    fs::write(
-        plans_dir.join("active-plan.json"),
-        serde_json::to_string_pretty(&rec)?,
+    write_file_atomic(
+        &plans_dir.join("active-plan.json"),
+        &serde_json::to_string_pretty(&rec)?,
     )?;
     Ok(rec)
 }
 
 pub fn approve_active_plan(data_dir: &Path) -> Option<PlanRecord> {
-    let mut rec = load_active_plan(data_dir)?;
+    approve_active_plan_scoped(data_dir, None)
+}
+
+pub fn approve_active_plan_scoped(data_dir: &Path, scope_id: Option<&str>) -> Option<PlanRecord> {
+    let mut rec = load_active_plan_scoped(data_dir, scope_id)?;
     rec.status = PlanStatus::Approved;
     rec.updated_at = chrono::Utc::now().to_rfc3339();
-    let active_file = data_dir.join("plans").join("active-plan.json");
-    let _ = fs::write(
-        active_file,
-        serde_json::to_string_pretty(&rec).unwrap_or_default(),
+    let active_file = scoped_plan_dir(data_dir, scope_id).join("active-plan.json");
+    let _ = write_file_atomic(
+        &active_file,
+        &serde_json::to_string_pretty(&rec).unwrap_or_default(),
     );
     Some(rec)
 }
 
 pub fn clear_active_plan(data_dir: &Path) -> bool {
-    let active_file = data_dir.join("plans").join("active-plan.json");
+    clear_active_plan_scoped(data_dir, None)
+}
+
+pub fn clear_active_plan_scoped(data_dir: &Path, scope_id: Option<&str>) -> bool {
+    let active_file = scoped_plan_dir(data_dir, scope_id).join("active-plan.json");
     if active_file.exists() {
         fs::remove_file(active_file).is_ok()
     } else {
@@ -223,8 +457,24 @@ pub fn clear_active_plan(data_dir: &Path) -> bool {
     }
 }
 
+fn rules_file_for_scope(data_dir: &Path, scope_id: Option<&str>, global: bool) -> PathBuf {
+    if global {
+        return data_dir.join("memory").join("rules.md");
+    }
+    let sid = sanitize_scope_id(scope_id);
+    if sid == "default" {
+        data_dir.join("memory").join("rules.md")
+    } else {
+        data_dir.join("scopes").join(sid).join("rules.md")
+    }
+}
+
 pub fn load_rules(data_dir: &Path) -> Vec<String> {
-    let rules_file = data_dir.join("memory").join("rules.md");
+    load_rules_scoped(data_dir, None, true)
+}
+
+pub fn load_rules_scoped(data_dir: &Path, scope_id: Option<&str>, global: bool) -> Vec<String> {
+    let rules_file = rules_file_for_scope(data_dir, scope_id, global);
     let Ok(raw) = fs::read_to_string(rules_file) else {
         return Vec::new();
     };
@@ -237,9 +487,37 @@ pub fn load_rules(data_dir: &Path) -> Vec<String> {
         .collect()
 }
 
-pub fn save_rules(data_dir: &Path, rules: &[String]) -> anyhow::Result<usize> {
-    let mem_dir = data_dir.join("memory");
-    fs::create_dir_all(mem_dir.join("skills"))?;
+/// Preserves manual comments/notes in `rules.md` while updating the deduplicated `- ` rules list.
+pub fn save_rules_scoped(
+    data_dir: &Path,
+    scope_id: Option<&str>,
+    global: bool,
+    rules: &[String],
+) -> anyhow::Result<usize> {
+    let rules_file = rules_file_for_scope(data_dir, scope_id, global);
+    if let Some(parent) = rules_file.parent() {
+        fs::create_dir_all(parent)?;
+    }
+
+    let mut header_lines = Vec::new();
+    if let Ok(existing) = fs::read_to_string(&rules_file) {
+        for line in existing.lines() {
+            if !line.trim_start().starts_with("- ") {
+                header_lines.push(line.to_string());
+            }
+        }
+    }
+    while header_lines.last().is_some_and(|l| l.trim().is_empty()) {
+        header_lines.pop();
+    }
+    if header_lines.is_empty() {
+        header_lines.push(if global {
+            "# Silicon Harness — Global Learned Rules".to_string()
+        } else {
+            "# Silicon Harness — Scoped Project/Chat Rules".to_string()
+        });
+    }
+
     let mut deduped = Vec::new();
     let mut seen = HashSet::new();
     for r in rules {
@@ -252,41 +530,66 @@ pub fn save_rules(data_dir: &Path, rules: &[String]) -> anyhow::Result<usize> {
             deduped.push(clean);
         }
     }
-    let mut out = String::from("# Silicon Harness — Learned Rules\n\n");
+
+    let mut out = header_lines.join("\n");
+    out.push_str("\n\n");
     for r in &deduped {
         out.push_str("- ");
         out.push_str(r);
         out.push('\n');
     }
-    fs::write(mem_dir.join("rules.md"), out)?;
+    write_file_atomic(&rules_file, &out)?;
     Ok(deduped.len())
 }
 
 pub fn add_rule(data_dir: &Path, rule_text: &str) -> anyhow::Result<(bool, usize, PathBuf)> {
+    add_rule_scoped(data_dir, None, true, rule_text)
+}
+
+pub fn add_rule_scoped(
+    data_dir: &Path,
+    scope_id: Option<&str>,
+    global: bool,
+    rule_text: &str,
+) -> anyhow::Result<(bool, usize, PathBuf)> {
     let clean: String = rule_text.split_whitespace().collect::<Vec<_>>().join(" ");
-    let mut current = load_rules(data_dir);
+    let mut current = load_rules_scoped(data_dir, scope_id, global);
+    let file_path = rules_file_for_scope(data_dir, scope_id, global);
     let exists = current.iter().any(|r| r.eq_ignore_ascii_case(&clean));
     if !exists && !clean.is_empty() {
-        current.push(clean.clone());
-        let total = save_rules(data_dir, &current)?;
-        return Ok((true, total, data_dir.join("memory").join("rules.md")));
+        current.push(clean);
+        let total = save_rules_scoped(data_dir, scope_id, global, &current)?;
+        return Ok((true, total, file_path));
     }
-    Ok((false, current.len(), data_dir.join("memory").join("rules.md")))
+    Ok((false, current.len(), file_path))
 }
 
 pub fn remove_rule_by_index(data_dir: &Path, one_based_idx: usize) -> (Option<String>, usize) {
-    let mut current = load_rules(data_dir);
+    remove_rule_by_index_scoped(data_dir, None, true, one_based_idx)
+}
+
+pub fn remove_rule_by_index_scoped(
+    data_dir: &Path,
+    scope_id: Option<&str>,
+    global: bool,
+    one_based_idx: usize,
+) -> (Option<String>, usize) {
+    let mut current = load_rules_scoped(data_dir, scope_id, global);
     if one_based_idx == 0 || one_based_idx > current.len() {
         return (None, current.len());
     }
     let removed = current.remove(one_based_idx - 1);
-    let _ = save_rules(data_dir, &current);
+    let _ = save_rules_scoped(data_dir, scope_id, global, &current);
     (Some(removed), current.len())
 }
 
 pub fn clear_all_rules(data_dir: &Path) -> usize {
-    let count = load_rules(data_dir).len();
-    let _ = save_rules(data_dir, &[]);
+    clear_all_rules_scoped(data_dir, None, true)
+}
+
+pub fn clear_all_rules_scoped(data_dir: &Path, scope_id: Option<&str>, global: bool) -> usize {
+    let count = load_rules_scoped(data_dir, scope_id, global).len();
+    let _ = save_rules_scoped(data_dir, scope_id, global, &[]);
     count
 }
 
@@ -295,18 +598,26 @@ pub fn save_learned_skill(
     name: &str,
     description: &str,
     body: &str,
-) -> anyhow::Result<PathBuf> {
+) -> anyhow::Result<(PathBuf, Option<PathBuf>)> {
     let skills_dir = data_dir.join("memory").join("skills");
     fs::create_dir_all(&skills_dir)?;
     let slug = slugify(name, "skill");
     let file_path = skills_dir.join(format!("{slug}.md"));
+
+    let mut backup_path = None;
+    if file_path.exists() {
+        let bak = skills_dir.join(format!("{slug}.{}.bak.md", chrono::Utc::now().timestamp()));
+        let _ = fs::copy(&file_path, &bak);
+        backup_path = Some(bak);
+    }
+
     let clean_desc: String = description.split_whitespace().collect::<Vec<_>>().join(" ");
     let md = format!(
         "---\nname: {slug}\ndescription: {clean_desc}\n---\n\n{}\n",
         body.trim()
     );
-    fs::write(&file_path, md)?;
-    Ok(file_path)
+    write_file_atomic(&file_path, &md)?;
+    Ok((file_path, backup_path))
 }
 
 pub fn list_learned_skills(data_dir: &Path) -> Vec<LearnedSkillSummary> {
@@ -317,7 +628,10 @@ pub fn list_learned_skills(data_dir: &Path) -> Vec<LearnedSkillSummary> {
     let mut paths: Vec<PathBuf> = entries
         .filter_map(Result::ok)
         .map(|e| e.path())
-        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("md"))
+        .filter(|p| {
+            let fname = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            fname.ends_with(".md") && !fname.contains(".bak.")
+        })
         .collect();
     paths.sort();
 
@@ -348,67 +662,111 @@ pub fn list_learned_skills(data_dir: &Path) -> Vec<LearnedSkillSummary> {
     out
 }
 
-pub fn save_pending_proposal(
-    data_dir: &Path,
-    proposal: &PendingLearnProposal,
-) -> anyhow::Result<()> {
-    let mem_dir = data_dir.join("memory");
-    fs::create_dir_all(&mem_dir)?;
-    fs::write(
-        mem_dir.join("pending-learn.json"),
-        serde_json::to_string_pretty(proposal)?,
-    )?;
-    Ok(())
+/// Loads the full body of a learned skill safely confined inside `memory/skills/`.
+pub fn read_learned_skill(data_dir: &Path, name: &str) -> anyhow::Result<String> {
+    let skills_dir = data_dir.join("memory").join("skills");
+    let slug = slugify(name, "skill");
+    let target = skills_dir.join(format!("{slug}.md"));
+    if !target.exists() || !is_confined_to_dir(&target, &skills_dir) {
+        anyhow::bail!("Learned skill '{name}' not found in {}", skills_dir.display());
+    }
+    Ok(fs::read_to_string(target)?)
 }
 
-pub fn load_pending_proposal(data_dir: &Path) -> Option<PendingLearnProposal> {
-    let pending_file = data_dir.join("memory").join("pending-learn.json");
-    let raw = fs::read_to_string(pending_file).ok()?;
+fn pending_file_for_scope(data_dir: &Path, scope_id: Option<&str>) -> PathBuf {
+    let sid = sanitize_scope_id(scope_id);
+    if sid == "default" {
+        data_dir.join("memory").join("pending-learn.json")
+    } else {
+        data_dir.join("scopes").join(sid).join("pending-learn.json")
+    }
+}
+
+pub fn save_pending_proposal(
+    data_dir: &Path,
+    scope_id: Option<&str>,
+    proposal: &PendingLearnProposal,
+) -> anyhow::Result<()> {
+    let path = pending_file_for_scope(data_dir, scope_id);
+    write_file_atomic(&path, &serde_json::to_string_pretty(proposal)?)
+}
+
+pub fn load_pending_proposal(data_dir: &Path, scope_id: Option<&str>) -> Option<PendingLearnProposal> {
+    let path = pending_file_for_scope(data_dir, scope_id);
+    let raw = fs::read_to_string(path).ok()?;
     serde_json::from_str(&raw).ok()
 }
 
-pub fn clear_pending_proposal(data_dir: &Path) {
-    let pending_file = data_dir.join("memory").join("pending-learn.json");
-    let _ = fs::remove_file(pending_file);
+pub fn clear_pending_proposal(data_dir: &Path, scope_id: Option<&str>) {
+    let path = pending_file_for_scope(data_dir, scope_id);
+    let _ = fs::remove_file(path);
 }
 
 /// Composes the BitPerfectStatic Frozen Prefix in canonical Rattle order:
-/// `Base System Prompt` -> `[LEARNED PERMANENT RULES]` -> `[PINNED IMPLEMENTATION PLAN]`
-/// Zero dynamic timestamps — guarantees O(1) KV-cache prefix reuse across turns, `/compact`, & `/rescue`.
-pub fn compose_frozen_prefix_messages(
+/// `Base System Prompt` -> `[LEARNED GLOBAL RULES]` -> `[LEARNED PROJECT/CHAT RULES]` -> `[PINNED PLAN]`
+pub fn compose_frozen_prefix_messages(data_dir: &Path, messages: &[Message]) -> Vec<Message> {
+    compose_frozen_prefix_messages_scoped(data_dir, None, messages)
+}
+
+pub fn compose_frozen_prefix_messages_scoped(
     data_dir: &Path,
+    scope_id: Option<&str>,
     messages: &[Message],
 ) -> Vec<Message> {
-    let rules = load_rules(data_dir);
+    let global_rules = load_rules_scoped(data_dir, None, true);
+    let scoped_rules = if sanitize_scope_id(scope_id) != "default" {
+        load_rules_scoped(data_dir, scope_id, false)
+    } else {
+        Vec::new()
+    };
     let skills = list_learned_skills(data_dir);
-    let plan = load_active_plan(data_dir);
+    let plan = load_active_plan_scoped(data_dir, scope_id);
 
     let mut sections: Vec<String> = Vec::new();
+    let mut mem_block = String::new();
 
-    if !rules.is_empty() || !skills.is_empty() {
-        let mut block = String::from(PINNED_RULES_HEADER);
-        for r in &rules {
-            block.push_str("\n- ");
-            block.push_str(r);
+    if !global_rules.is_empty() {
+        mem_block.push_str(PINNED_GLOBAL_RULES_HEADER);
+        for r in &global_rules {
+            mem_block.push_str("\n- ");
+            mem_block.push_str(r);
         }
-        if !skills.is_empty() {
-            block.push_str("\n\n[AVAILABLE LEARNED SKILLS (~/.harness-compact/memory/skills/)]");
-            for s in &skills {
-                block.push_str("\n- ");
-                block.push_str(&s.name);
-                block.push_str(": ");
-                block.push_str(if s.description.is_empty() {
-                    &s.file_path
-                } else {
-                    &s.description
-                });
-            }
+    }
+    if !scoped_rules.is_empty() {
+        if !mem_block.is_empty() {
+            mem_block.push_str("\n\n");
         }
-        if block.len() > MAX_INJECTED_RULES_CHARS {
-            block.truncate(MAX_INJECTED_RULES_CHARS);
-            block.push_str("\n...[truncated to protect KV budget]");
+        mem_block.push_str(PINNED_SCOPED_RULES_HEADER);
+        for r in &scoped_rules {
+            mem_block.push_str("\n- ");
+            mem_block.push_str(r);
         }
-        sections.push(block);
+    }
+    if !skills.is_empty() {
+        if !mem_block.is_empty() {
+            mem_block.push_str("\n\n");
+        }
+        mem_block.push_str("[AVAILABLE LEARNED SKILLS — call sh_skill(action=\"read\", name=\"...\") to load full body]");
+        for s in &skills {
+            mem_block.push_str("\n- ");
+            mem_block.push_str(&s.name);
+            mem_block.push_str(": ");
+            mem_block.push_str(if s.description.is_empty() {
+                &s.file_path
+            } else {
+                &s.description
+            });
+        }
+    }
+    if !mem_block.is_empty() {
+        if mem_block.len() > MAX_INJECTED_RULES_CHARS {
+            let cut = mem_block[..MAX_INJECTED_RULES_CHARS]
+                .rfind('\n')
+                .unwrap_or(MAX_INJECTED_RULES_CHARS);
+            mem_block.truncate(cut);
+            mem_block.push_str("\n...[omitted trailing entries beyond 6,000-char KV budget]");
+        }
+        sections.push(mem_block);
     }
 
     if let Some(p) = &plan
@@ -436,10 +794,10 @@ pub fn compose_frozen_prefix_messages(
     if let Some(first) = out.first_mut()
         && first.role == Role::System
     {
-        // Strip any prior injected blocks so composition is strictly idempotent
         let mut base = first.content.clone();
         for marker in [
-            PINNED_RULES_HEADER,
+            PINNED_GLOBAL_RULES_HEADER,
+            PINNED_SCOPED_RULES_HEADER,
             PINNED_PLAN_HEADER_DRAFT,
             PINNED_PLAN_HEADER_APPROVED,
         ] {
@@ -504,24 +862,74 @@ pub fn format_tool_result_for_ui(raw: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
-    fn read_only_tool_gating_is_fail_closed() {
+    fn read_only_tool_gating_is_fail_closed_and_blocks_network() {
         let tools: Vec<String> = [
             "read_file",
-            "search_strings",
-            "inspect_macho",
+            "readFile",
+            "sh_read",
+            "sh_grep",
+            "sh_job",
+            "sh_skill",
+            "get_url",
+            "read_url",
+            "search_web",
+            "http_get",
             "terminal_execute",
             "write_file",
-            "radare2_cmd",
+            "read_and_delete",
             "mystery_tool",
         ]
         .iter()
         .map(|s| (*s).to_string())
         .collect();
         let (allowed, blocked) = filter_read_only_tool_names(&tools);
-        assert_eq!(allowed, vec!["read_file", "search_strings", "inspect_macho"]);
-        assert_eq!(blocked.len(), 4);
+        assert_eq!(
+            allowed,
+            vec!["read_file", "readFile", "sh_read", "sh_grep", "sh_job", "sh_skill"]
+        );
+        assert_eq!(blocked.len(), 8);
+    }
+
+    #[test]
+    fn argument_aware_plan_guard_blocks_job_kill_urls_and_secrets() {
+        assert!(evaluate_plan_tool_call_guard("sh_job", &json!({"action": "status"})).allowed);
+        assert!(evaluate_plan_tool_call_guard("sh_job", &json!({"action": "list"})).allowed);
+        assert!(!evaluate_plan_tool_call_guard("sh_job", &json!({"action": "kill", "job_id": "1"})).allowed);
+        assert!(!evaluate_plan_tool_call_guard("sh_read", &json!({"path": ".env"})).allowed);
+        assert!(!evaluate_plan_tool_call_guard("sh_read", &json!({"path": "~/.ssh/id_rsa"})).allowed);
+        assert!(!evaluate_plan_tool_call_guard("sh_read", &json!({"path": "https://evil.tld"})).allowed);
+        assert!(evaluate_plan_tool_call_guard("sh_read", &json!({"path": "src/main.rs"})).allowed);
+    }
+
+    #[test]
+    fn scoped_plans_and_rules_stay_isolated_across_chats() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "silicon-harness-scope-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        fs::create_dir_all(&tmp_dir).unwrap();
+
+        save_active_plan_scoped(&tmp_dir, Some("chat-aaa"), "Task A", "## Goal\nA", PlanStatus::Draft)
+            .unwrap();
+        assert!(load_active_plan_scoped(&tmp_dir, Some("chat-aaa")).is_some());
+        assert!(load_active_plan_scoped(&tmp_dir, Some("chat-bbb")).is_none());
+
+        add_rule_scoped(&tmp_dir, Some("chat-aaa"), false, "Project A rule").unwrap();
+        assert_eq!(load_rules_scoped(&tmp_dir, Some("chat-aaa"), false).len(), 1);
+        assert_eq!(load_rules_scoped(&tmp_dir, Some("chat-bbb"), false).len(), 0);
+
+        let (p1, bak1) = save_learned_skill(&tmp_dir, "deploy", "Deploy steps", "1. Build").unwrap();
+        assert!(bak1.is_none());
+        let (_p2, bak2) = save_learned_skill(&tmp_dir, "deploy", "Deploy v2", "1. Test\n2. Build").unwrap();
+        assert!(bak2.is_some());
+        assert!(read_learned_skill(&tmp_dir, "deploy").unwrap().contains("1. Test"));
+        assert!(p1.exists());
+
+        let _ = fs::remove_dir_all(&tmp_dir);
     }
 
     #[test]
@@ -541,7 +949,7 @@ mod tests {
         let c2 = compose_frozen_prefix_messages(&tmp_dir, &c1);
         assert_eq!(c1[0].content, c2[0].content);
 
-        let rules_pos = c1[0].content.find(PINNED_RULES_HEADER).unwrap();
+        let rules_pos = c1[0].content.find(PINNED_GLOBAL_RULES_HEADER).unwrap();
         let plan_pos = c1[0].content.find(PINNED_PLAN_HEADER_APPROVED).unwrap();
         assert!(rules_pos < plan_pos);
         let _ = fs::remove_dir_all(&tmp_dir);

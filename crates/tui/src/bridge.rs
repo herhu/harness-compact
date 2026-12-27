@@ -4,10 +4,12 @@ use serde::{Deserialize, Serialize};
 use silicon_core::contracts::{CompactConfig, TokenBudget, estimate_messages_tokens};
 use silicon_core::edit::apply_fuzzy_cascade;
 use silicon_core::harness_state::{
-    PendingLearnProposal, PlanStatus, add_rule, approve_active_plan, clear_active_plan,
-    clear_all_rules, clear_pending_proposal, compose_frozen_prefix_messages, default_data_dir,
-    filter_read_only_tool_names, format_tool_result_for_ui, list_learned_skills, load_active_plan,
-    load_pending_proposal, load_rules, remove_rule_by_index, save_active_plan, save_learned_skill,
+    HARNESS_PROTOCOL_VERSION, HARNESS_VERSION, PendingLearnProposal, PlanStatus, add_rule_scoped,
+    approve_active_plan_scoped, clear_active_plan_scoped, clear_all_rules_scoped,
+    clear_pending_proposal, compose_frozen_prefix_messages_scoped, default_data_dir,
+    evaluate_plan_tool_call_guard, filter_read_only_tool_names, format_tool_result_for_ui,
+    list_learned_skills, load_active_plan_scoped, load_pending_proposal, load_rules_scoped,
+    read_learned_skill, remove_rule_by_index_scoped, save_active_plan_scoped, save_learned_skill,
     save_pending_proposal,
 };
 use silicon_core::jobs::{
@@ -57,9 +59,11 @@ pub struct PluginCompactRequest {
     /// Optional summary already generated natively via LM Studio SDK (avoids HTTP auth inside plugins).
     #[serde(default)]
     pub prebuilt_summary: Option<String>,
-    /// When true, injects `~/.harness-compact/memory/rules.md` + active `/plan` into Frozen Prefix before compacting.
+    /// When true, injects learned rules + active scoped `/plan` into Frozen Prefix before compacting.
     #[serde(default)]
     pub apply_harness_prefix: bool,
+    #[serde(default)]
+    pub scope_id: Option<String>,
 }
 
 fn default_true() -> bool {
@@ -96,7 +100,11 @@ pub async fn run_compact_stdin_bridge() -> Result<()> {
     let req: PluginCompactRequest = serde_json::from_str(&raw)?;
 
     let raw_msgs = if req.apply_harness_prefix {
-        compose_frozen_prefix_messages(&default_data_dir(), &req.messages)
+        compose_frozen_prefix_messages_scoped(
+            &default_data_dir(),
+            req.scope_id.as_deref(),
+            &req.messages,
+        )
     } else {
         req.messages.clone()
     };
@@ -245,29 +253,72 @@ pub async fn run_compact_stdin_bridge() -> Result<()> {
 #[derive(Debug, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum HarnessRpcRequest {
-    PlanLoad,
+    Ping,
+    PlanLoad {
+        #[serde(default)]
+        scope_id: Option<String>,
+    },
     PlanSave {
         goal: String,
         markdown: String,
         status: PlanStatus,
+        #[serde(default)]
+        scope_id: Option<String>,
     },
-    PlanApprove,
-    PlanClear,
+    PlanApprove {
+        #[serde(default)]
+        scope_id: Option<String>,
+    },
+    PlanClear {
+        #[serde(default)]
+        scope_id: Option<String>,
+    },
     GateTools {
         tool_names: Vec<String>,
     },
-    LearnList,
+    GuardToolCall {
+        tool_name: String,
+        #[serde(default)]
+        args: serde_json::Value,
+    },
+    LearnList {
+        #[serde(default)]
+        scope_id: Option<String>,
+    },
     LearnAddRule {
         rule: String,
+        #[serde(default)]
+        scope_id: Option<String>,
+        #[serde(default)]
+        global: bool,
     },
     LearnRemoveRule {
         index: usize,
+        #[serde(default)]
+        scope_id: Option<String>,
+        #[serde(default)]
+        global: bool,
     },
-    LearnClearRules,
+    LearnClearRules {
+        #[serde(default)]
+        scope_id: Option<String>,
+        #[serde(default)]
+        global: bool,
+    },
     LearnSaveProposal {
         proposal: PendingLearnProposal,
+        #[serde(default)]
+        scope_id: Option<String>,
     },
-    LearnCommitProposal,
+    LearnCommitProposal {
+        #[serde(default)]
+        scope_id: Option<String>,
+        #[serde(default)]
+        global: bool,
+    },
+    SkillRead {
+        name: String,
+    },
     FormatToolResult {
         raw: String,
     },
@@ -339,62 +390,88 @@ pub enum HarnessRpcRequest {
 /// Executes one `HarnessRpcRequest` cleanly (shared by both `--harness-rpc` and `--daemon`).
 fn execute_sync_rpc(data_dir: &Path, req: HarnessRpcRequest) -> Result<serde_json::Value> {
     let val = match req {
-        HarnessRpcRequest::PlanLoad => serde_json::json!({
-            "plan": load_active_plan(data_dir),
+        HarnessRpcRequest::Ping => serde_json::json!({
+            "version": HARNESS_VERSION,
+            "protocol": HARNESS_PROTOCOL_VERSION,
+            "dataDir": data_dir.display().to_string(),
+        }),
+        HarnessRpcRequest::PlanLoad { scope_id } => serde_json::json!({
+            "plan": load_active_plan_scoped(data_dir, scope_id.as_deref()),
         }),
         HarnessRpcRequest::PlanSave {
             goal,
             markdown,
             status,
+            scope_id,
         } => {
-            let rec = save_active_plan(data_dir, &goal, &markdown, status)?;
+            let rec = save_active_plan_scoped(data_dir, scope_id.as_deref(), &goal, &markdown, status)?;
             serde_json::json!({ "plan": rec })
         }
-        HarnessRpcRequest::PlanApprove => serde_json::json!({
-            "plan": approve_active_plan(data_dir),
+        HarnessRpcRequest::PlanApprove { scope_id } => serde_json::json!({
+            "plan": approve_active_plan_scoped(data_dir, scope_id.as_deref()),
         }),
-        HarnessRpcRequest::PlanClear => serde_json::json!({
-            "cleared": clear_active_plan(data_dir),
+        HarnessRpcRequest::PlanClear { scope_id } => serde_json::json!({
+            "cleared": clear_active_plan_scoped(data_dir, scope_id.as_deref()),
         }),
         HarnessRpcRequest::GateTools { tool_names } => {
             let (allowed, blocked) = filter_read_only_tool_names(&tool_names);
             serde_json::json!({ "allowed": allowed, "blocked": blocked })
         }
-        HarnessRpcRequest::LearnList => {
-            let rules = load_rules(data_dir);
+        HarnessRpcRequest::GuardToolCall { tool_name, args } => {
+            serde_json::to_value(evaluate_plan_tool_call_guard(&tool_name, &args))?
+        }
+        HarnessRpcRequest::LearnList { scope_id } => {
+            let global_rules = load_rules_scoped(data_dir, None, true);
+            let scoped_rules = if scope_id.as_deref().is_some_and(|s| s != "default") {
+                load_rules_scoped(data_dir, scope_id.as_deref(), false)
+            } else {
+                Vec::new()
+            };
             let skills = list_learned_skills(data_dir);
-            let pending = load_pending_proposal(data_dir);
+            let pending = load_pending_proposal(data_dir, scope_id.as_deref());
             serde_json::json!({
-                "rules": rules,
+                "globalRules": global_rules,
+                "scopedRules": scoped_rules,
+                "rules": global_rules,
                 "skills": skills,
                 "pending": pending,
                 "rulesFile": data_dir.join("memory").join("rules.md").display().to_string(),
                 "skillsDir": data_dir.join("memory").join("skills").display().to_string(),
             })
         }
-        HarnessRpcRequest::LearnAddRule { rule } => {
-            let (added, total, file_path) = add_rule(data_dir, &rule)?;
+        HarnessRpcRequest::LearnAddRule {
+            rule,
+            scope_id,
+            global,
+        } => {
+            let (added, total, file_path) =
+                add_rule_scoped(data_dir, scope_id.as_deref(), global, &rule)?;
             serde_json::json!({
                 "added": added,
                 "total": total,
                 "filePath": file_path.display().to_string(),
             })
         }
-        HarnessRpcRequest::LearnRemoveRule { index } => {
-            let (removed, remaining) = remove_rule_by_index(data_dir, index);
+        HarnessRpcRequest::LearnRemoveRule {
+            index,
+            scope_id,
+            global,
+        } => {
+            let (removed, remaining) =
+                remove_rule_by_index_scoped(data_dir, scope_id.as_deref(), global, index);
             serde_json::json!({ "removed": removed, "remaining": remaining })
         }
-        HarnessRpcRequest::LearnClearRules => {
-            let cleared = clear_all_rules(data_dir);
-            clear_pending_proposal(data_dir);
+        HarnessRpcRequest::LearnClearRules { scope_id, global } => {
+            let cleared = clear_all_rules_scoped(data_dir, scope_id.as_deref(), global);
+            clear_pending_proposal(data_dir, scope_id.as_deref());
             serde_json::json!({ "cleared": cleared })
         }
-        HarnessRpcRequest::LearnSaveProposal { proposal } => {
-            save_pending_proposal(data_dir, &proposal)?;
+        HarnessRpcRequest::LearnSaveProposal { proposal, scope_id } => {
+            save_pending_proposal(data_dir, scope_id.as_deref(), &proposal)?;
             serde_json::json!({ "saved": true })
         }
-        HarnessRpcRequest::LearnCommitProposal => {
-            let Some(pending) = load_pending_proposal(data_dir) else {
+        HarnessRpcRequest::LearnCommitProposal { scope_id, global } => {
+            let Some(pending) = load_pending_proposal(data_dir, scope_id.as_deref()) else {
                 return Ok(serde_json::json!({
                     "committed": false,
                     "addedRules": 0,
@@ -402,24 +479,34 @@ fn execute_sync_rpc(data_dir: &Path, req: HarnessRpcRequest) -> Result<serde_jso
                 }));
             };
             let mut added_rules = 0usize;
+            let mut target_file = data_dir.join("memory").join("rules.md");
             for r in &pending.rules {
-                if add_rule(data_dir, r)?.0 {
+                let (added, _tot, fp) = add_rule_scoped(data_dir, scope_id.as_deref(), global, r)?;
+                target_file = fp;
+                if added {
                     added_rules += 1;
                 }
             }
             let mut saved_skills = Vec::new();
             for s in &pending.skills {
-                let p = save_learned_skill(data_dir, &s.name, &s.description, &s.body)?;
-                saved_skills.push(p.display().to_string());
+                let (p, bak) = save_learned_skill(data_dir, &s.name, &s.description, &s.body)?;
+                saved_skills.push(serde_json::json!({
+                    "path": p.display().to_string(),
+                    "backupPath": bak.map(|b| b.display().to_string()),
+                }));
             }
-            clear_pending_proposal(data_dir);
+            clear_pending_proposal(data_dir, scope_id.as_deref());
             serde_json::json!({
                 "committed": true,
                 "addedRules": added_rules,
-                "totalRules": load_rules(data_dir).len(),
+                "totalRules": load_rules_scoped(data_dir, scope_id.as_deref(), global).len(),
                 "savedSkills": saved_skills,
-                "rulesFile": data_dir.join("memory").join("rules.md").display().to_string(),
+                "rulesFile": target_file.display().to_string(),
             })
+        }
+        HarnessRpcRequest::SkillRead { name } => {
+            let body = read_learned_skill(data_dir, &name)?;
+            serde_json::json!({ "name": name, "body": body })
         }
         HarnessRpcRequest::FormatToolResult { raw } => serde_json::json!({
             "formatted": format_tool_result_for_ui(&raw),
