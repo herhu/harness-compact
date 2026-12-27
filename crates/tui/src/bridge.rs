@@ -15,6 +15,9 @@ use silicon_core::harness_state::{
     remove_rule_by_index_scoped, save_active_plan_scoped, save_learned_skill_scoped,
     save_pending_proposal,
 };
+use silicon_core::hippocampus::{
+    ExtractedMemoryInput, HippocampusStore, ToolEpisodeEvent,
+};
 use silicon_core::jobs::{
     exec_with_auto_background, exec_with_auto_background_async, job_kill, job_list, job_status,
 };
@@ -424,6 +427,61 @@ pub enum HarnessRpcRequest {
         #[serde(default = "default_true")]
         recursive: bool,
     },
+    MemoryRecordEpisode {
+        #[serde(default)]
+        scope_id: Option<String>,
+        #[serde(default)]
+        workspace_root: Option<String>,
+        user_text: String,
+        assistant_text: String,
+        #[serde(default)]
+        tool_events: Vec<ToolEpisodeEvent>,
+    },
+    MemoryPending {
+        #[serde(default)]
+        scope_id: Option<String>,
+        #[serde(default)]
+        limit: Option<usize>,
+        #[serde(default)]
+        max_chars: Option<usize>,
+    },
+    MemoryCommitSleep {
+        #[serde(default)]
+        scope_id: Option<String>,
+        #[serde(default)]
+        workspace_root: Option<String>,
+        #[serde(default)]
+        episode_ids: Vec<i64>,
+        #[serde(default)]
+        items: Vec<ExtractedMemoryInput>,
+    },
+    MemoryRecall {
+        #[serde(default)]
+        scope_id: Option<String>,
+        #[serde(default)]
+        workspace_root: Option<String>,
+        #[serde(default)]
+        query: String,
+        #[serde(default)]
+        limit: Option<usize>,
+        #[serde(default)]
+        max_chars: Option<usize>,
+    },
+    MemoryList {
+        #[serde(default)]
+        scope_id: Option<String>,
+        #[serde(default)]
+        workspace_root: Option<String>,
+        #[serde(default)]
+        limit: Option<usize>,
+    },
+    MemoryForget {
+        id: i64,
+    },
+    MemoryClear {
+        #[serde(default)]
+        scope_id: Option<String>,
+    },
 }
 
 /// Executes one `HarnessRpcRequest` cleanly (shared by both `--harness-rpc` and `--daemon`).
@@ -721,6 +779,94 @@ fn execute_sync_rpc(data_dir: &Path, req: HarnessRpcRequest) -> Result<serde_jso
                 .as_deref()
                 .map(|d| resolve_workspace_path(base_cwd, d));
             execute_fs_op(&action, &src, dst.as_deref(), overwrite, recursive)?
+        }
+        HarnessRpcRequest::MemoryRecordEpisode {
+            scope_id,
+            workspace_root,
+            user_text,
+            assistant_text,
+            tool_events,
+        } => {
+            let store = HippocampusStore::open_default(data_dir)?;
+            let res = store.record_episode(
+                scope_id.as_deref(),
+                workspace_root.as_deref(),
+                &user_text,
+                &assistant_text,
+                &tool_events,
+            )?;
+            serde_json::to_value(res)?
+        }
+        HarnessRpcRequest::MemoryPending {
+            scope_id,
+            limit,
+            max_chars,
+        } => {
+            let store = HippocampusStore::open_default(data_dir)?;
+            let res = store.list_pending_episodes(
+                scope_id.as_deref(),
+                limit.unwrap_or(12),
+                max_chars.unwrap_or(10_000),
+            )?;
+            serde_json::to_value(res)?
+        }
+        HarnessRpcRequest::MemoryCommitSleep {
+            scope_id,
+            workspace_root,
+            episode_ids,
+            items,
+        } => {
+            let mut store = HippocampusStore::open_default(data_dir)?;
+            let res = store.commit_sleep(
+                scope_id.as_deref(),
+                workspace_root.as_deref(),
+                &episode_ids,
+                &items,
+            )?;
+            serde_json::to_value(res)?
+        }
+        HarnessRpcRequest::MemoryRecall {
+            scope_id,
+            workspace_root,
+            query,
+            limit,
+            max_chars,
+        } => {
+            let mut store = HippocampusStore::open_default(data_dir)?;
+            let res = store.recall_memories(
+                scope_id.as_deref(),
+                workspace_root.as_deref(),
+                &query,
+                limit.unwrap_or(8),
+                max_chars.unwrap_or(1_600),
+            )?;
+            serde_json::to_value(res)?
+        }
+        HarnessRpcRequest::MemoryList {
+            scope_id,
+            workspace_root,
+            limit,
+        } => {
+            let store = HippocampusStore::open_default(data_dir)?;
+            let res = store.list_memories(
+                scope_id.as_deref(),
+                workspace_root.as_deref(),
+                limit.unwrap_or(30),
+            )?;
+            serde_json::to_value(res)?
+        }
+        HarnessRpcRequest::MemoryForget { id } => {
+            let store = HippocampusStore::open_default(data_dir)?;
+            let removed = store.forget_memory(id)?;
+            serde_json::json!({ "removed": removed, "id": id })
+        }
+        HarnessRpcRequest::MemoryClear { scope_id } => {
+            let store = HippocampusStore::open_default(data_dir)?;
+            let (memories_cleared, episodes_cleared) = store.clear_scope(scope_id.as_deref())?;
+            serde_json::json!({
+                "memoriesCleared": memories_cleared,
+                "episodesCleared": episodes_cleared,
+            })
         }
     };
     Ok(val)

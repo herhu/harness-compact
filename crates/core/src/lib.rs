@@ -3,6 +3,7 @@ pub mod audit;
 pub mod contracts;
 pub mod edit;
 pub mod harness_state;
+pub mod hippocampus;
 pub mod jobs;
 pub mod kv;
 pub mod llm;
