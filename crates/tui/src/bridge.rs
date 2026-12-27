@@ -2,6 +2,7 @@ use anyhow::Result;
 use chrono::Local;
 use serde::{Deserialize, Serialize};
 use silicon_core::contracts::{CompactConfig, TokenBudget, estimate_messages_tokens};
+use silicon_core::edit::apply_fuzzy_cascade;
 use silicon_core::harness_state::{
     PendingLearnProposal, PlanStatus, add_rule, approve_active_plan, clear_active_plan,
     clear_all_rules, clear_pending_proposal, compose_frozen_prefix_messages, default_data_dir,
@@ -9,6 +10,7 @@ use silicon_core::harness_state::{
     load_pending_proposal, load_rules, remove_rule_by_index, save_active_plan, save_learned_skill,
     save_pending_proposal,
 };
+use silicon_core::jobs::{exec_with_auto_background, job_kill, job_list, job_status};
 use silicon_core::kv::normalize_for_kv;
 use silicon_core::llm::LlmClient;
 use silicon_core::lms_import::export_lms_rescued_conversation;
@@ -16,9 +18,13 @@ use silicon_core::memory::{
     CompactionParams, CompactionReport, LineageStore, StrategyKind,
     aggressive_prune_for_manual_compact, run_compaction,
 };
+use silicon_core::tools::{
+    execute_fs_op, grep_search_parallel, list_dir_entries, resolve_workspace_path,
+    stream_read_file_lines,
+};
 use silicon_core::types::{Message, NoThinkStrategy};
 use std::io::Read;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Deserialize)]
 pub struct PluginCompactRequest {
@@ -263,6 +269,67 @@ pub enum HarnessRpcRequest {
     FormatToolResult {
         raw: String,
     },
+    ToolExec {
+        command: String,
+        #[serde(default)]
+        cwd: Option<String>,
+        #[serde(default)]
+        wait_ms: Option<u64>,
+        #[serde(default)]
+        env: Option<serde_json::Map<String, serde_json::Value>>,
+    },
+    ToolJob {
+        action: String, // "status" | "list" | "kill"
+        #[serde(default)]
+        job_id: Option<String>,
+        #[serde(default)]
+        tail_chars: Option<usize>,
+    },
+    ToolRead {
+        path: String,
+        #[serde(default)]
+        cwd: Option<String>,
+        #[serde(default)]
+        offset: Option<usize>,
+        #[serde(default)]
+        limit: Option<usize>,
+        #[serde(default)]
+        list_dir: bool,
+        #[serde(default)]
+        show_hidden: bool,
+    },
+    ToolGrep {
+        pattern: String,
+        #[serde(default)]
+        path: Option<String>,
+        #[serde(default)]
+        cwd: Option<String>,
+        #[serde(default)]
+        max_results: Option<usize>,
+    },
+    ToolEdit {
+        path: String,
+        #[serde(default)]
+        cwd: Option<String>,
+        #[serde(default)]
+        old_string: Option<String>,
+        #[serde(default)]
+        new_string: Option<String>,
+        #[serde(default)]
+        write_content: Option<String>,
+    },
+    ToolFs {
+        action: String, // "mkdir" | "move" | "copy" | "delete"
+        source: String,
+        #[serde(default)]
+        destination: Option<String>,
+        #[serde(default)]
+        cwd: Option<String>,
+        #[serde(default)]
+        overwrite: bool,
+        #[serde(default = "default_true")]
+        recursive: bool,
+    },
 }
 
 /// Sub-millisecond Rust JSON-RPC bridge for `/plan`, `/learn`, tool gating, and UI formatting.
@@ -359,6 +426,123 @@ pub fn run_harness_rpc_bridge() -> Result<()> {
         HarnessRpcRequest::FormatToolResult { raw } => serde_json::json!({
             "formatted": format_tool_result_for_ui(&raw),
         }),
+        HarnessRpcRequest::ToolExec {
+            command,
+            cwd,
+            wait_ms,
+            env,
+        } => {
+            let base_cwd = cwd
+                .as_deref()
+                .map(PathBuf::from)
+                .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+            let outcome = exec_with_auto_background(
+                &data_dir,
+                &command,
+                &base_cwd,
+                wait_ms,
+                env.as_ref(),
+            )?;
+            serde_json::to_value(outcome)?
+        }
+        HarnessRpcRequest::ToolJob {
+            action,
+            job_id,
+            tail_chars,
+        } => match action.as_str() {
+            "list" => serde_json::json!({ "jobs": job_list(&data_dir) }),
+            "status" | "tail" => {
+                let id = job_id.as_deref().unwrap_or("");
+                serde_json::to_value(job_status(&data_dir, id, tail_chars.unwrap_or(6_000))?)?
+            }
+            "kill" => {
+                let id = job_id.as_deref().unwrap_or("");
+                job_kill(&data_dir, id)?
+            }
+            other => anyhow::bail!("Unknown sh_job action '{other}'"),
+        },
+        HarnessRpcRequest::ToolRead {
+            path,
+            cwd,
+            offset,
+            limit,
+            list_dir,
+            show_hidden,
+        } => {
+            let base_cwd = cwd.as_deref().map(Path::new).unwrap_or_else(|| Path::new("."));
+            let target = resolve_workspace_path(base_cwd, &path);
+            if list_dir || target.is_dir() {
+                let entries = list_dir_entries(&target, show_hidden)?;
+                serde_json::json!({ "path": target.display().to_string(), "entries": entries })
+            } else {
+                let text = stream_read_file_lines(
+                    &target,
+                    offset.unwrap_or(0),
+                    limit.unwrap_or(200),
+                )?;
+                serde_json::json!({ "path": target.display().to_string(), "content": text })
+            }
+        }
+        HarnessRpcRequest::ToolGrep {
+            pattern,
+            path,
+            cwd,
+            max_results,
+        } => {
+            let base_cwd = cwd.as_deref().map(Path::new).unwrap_or_else(|| Path::new("."));
+            let root = resolve_workspace_path(base_cwd, path.as_deref().unwrap_or("."));
+            let hits = grep_search_parallel(&root, &pattern, max_results.unwrap_or(50))?;
+            serde_json::json!({ "root": root.display().to_string(), "matches": hits })
+        }
+        HarnessRpcRequest::ToolEdit {
+            path,
+            cwd,
+            old_string,
+            new_string,
+            write_content,
+        } => {
+            let base_cwd = cwd.as_deref().map(Path::new).unwrap_or_else(|| Path::new("."));
+            let target = resolve_workspace_path(base_cwd, &path);
+            if let Some(content) = write_content {
+                if let Some(parent) = target.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                std::fs::write(&target, &content)?;
+                serde_json::json!({
+                    "ok": true,
+                    "mode": "write",
+                    "path": target.display().to_string(),
+                    "bytesWritten": content.len(),
+                })
+            } else {
+                let old = old_string.as_deref().unwrap_or("");
+                let new = new_string.as_deref().unwrap_or("");
+                let current = std::fs::read_to_string(&target)?;
+                let res = apply_fuzzy_cascade(&current, old, new)?;
+                std::fs::write(&target, &res.updated_content)?;
+                serde_json::json!({
+                    "ok": true,
+                    "mode": "fuzzy_cascade",
+                    "matchedStage": res.matched_stage,
+                    "path": target.display().to_string(),
+                })
+            }
+        }
+        HarnessRpcRequest::ToolFs {
+            action,
+            source,
+            destination,
+            cwd,
+            overwrite,
+            recursive,
+        } => {
+            let base_cwd = cwd.as_deref().map(Path::new).unwrap_or_else(|| Path::new("."));
+            let src = resolve_workspace_path(base_cwd, &source);
+            let dst = destination
+                .as_deref()
+                .map(|d| resolve_workspace_path(base_cwd, d));
+            execute_fs_op(&action, &src, dst.as_deref(), overwrite, recursive)?
+        }
     };
 
     println!("{}", serde_json::to_string(&val)?);

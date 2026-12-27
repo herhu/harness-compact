@@ -1,0 +1,344 @@
+//! Process-group-isolated shell executor & persistent background job pool.
+//! - Spawns every command in its own PGID (`process_group(0)`), so `job_kill` cleans up
+//!   the entire process tree (`kill -TERM -<pgid>` -> `kill -KILL -<pgid>`) with zero orphans.
+//! - Redirects stdout+stderr to `~/.harness-compact/logs/<job_id>.log` and records exit code
+//!   to `~/.harness-compact/jobs/<job_id>.exit` so jobs survive across one-shot RPC calls.
+//! - Auto-promotes commands running past `wait_ms` (default 20s, safely under LM Studio's
+//!   60s MCP wall) to background jobs, returning partial output tail + `job_id`.
+
+use crate::safety::{check_hardline_floor, wrap_untrusted_tool_result};
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom};
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+const DEFAULT_WAIT_MS: u64 = 20_000;
+const MAX_WAIT_MS: u64 = 45_000;
+const INLINE_OUTPUT_CAP: usize = 8_000;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JobRecord {
+    pub job_id: String,
+    pub pid: u32,
+    pub command: String,
+    pub cwd: String,
+    pub log_path: String,
+    pub exit_path: String,
+    pub started_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExecOutcome {
+    pub status: String, // "completed" | "running"
+    pub job_id: String,
+    pub pid: u32,
+    pub exit_code: Option<i32>,
+    pub output: String,
+    pub log_path: String,
+}
+
+fn jobs_dir(data_dir: &Path) -> PathBuf {
+    data_dir.join("jobs")
+}
+
+fn logs_dir(data_dir: &Path) -> PathBuf {
+    data_dir.join("logs")
+}
+
+fn is_pid_alive(pid: u32) -> bool {
+    let Ok(out) = Command::new("/bin/ps")
+        .args(["-o", "state=", "-p", &pid.to_string()])
+        .output()
+    else {
+        return false;
+    };
+    if !out.status.success() {
+        return false;
+    }
+    let state = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    !state.is_empty() && !state.starts_with('Z')
+}
+
+fn read_exit_code(exit_path: &Path) -> Option<i32> {
+    fs::read_to_string(exit_path)
+        .ok()
+        .and_then(|s| s.trim().parse::<i32>().ok())
+}
+
+pub fn read_log_tail(log_path: &Path, max_chars: usize) -> String {
+    let Ok(mut f) = File::open(log_path) else {
+        return String::new();
+    };
+    let Ok(meta) = f.metadata() else {
+        return String::new();
+    };
+    let len = meta.len();
+    let max_bytes = (max_chars as u64).saturating_mul(2).max(4096);
+    if len > max_bytes {
+        let _ = f.seek(SeekFrom::Start(len - max_bytes));
+    }
+    let mut buf = Vec::new();
+    let _ = f.read_to_end(&mut buf);
+    let text = String::from_utf8_lossy(&buf);
+    if text.len() <= max_chars {
+        return text.into_owned();
+    }
+    let mut start = text.len() - max_chars;
+    while start < text.len() && !text.is_char_boundary(start) {
+        start += 1;
+    }
+    format!("...[truncated earlier output — full log at {}]...\n{}", log_path.display(), &text[start..])
+}
+
+/// Executes `command` in `cwd` inside its own process group, waiting up to `wait_ms`
+/// (clamped to 1s..=45s) before promoting it to a background job.
+pub fn exec_with_auto_background(
+    data_dir: &Path,
+    command: &str,
+    cwd: &Path,
+    wait_ms: Option<u64>,
+    extra_env: Option<&serde_json::Map<String, serde_json::Value>>,
+) -> Result<ExecOutcome> {
+    if let Err(reason) = check_hardline_floor(command) {
+        bail!("{reason}");
+    }
+    if !cwd.is_dir() {
+        bail!("Working directory does not exist: {}", cwd.display());
+    }
+
+    let jdir = jobs_dir(data_dir);
+    let ldir = logs_dir(data_dir);
+    fs::create_dir_all(&jdir)?;
+    fs::create_dir_all(&ldir)?;
+
+    let job_id = format!(
+        "job-{}-{}",
+        chrono::Utc::now().timestamp_millis(),
+        &uuid::Uuid::new_v4().simple().to_string()[..6]
+    );
+    let log_path = ldir.join(format!("{job_id}.log"));
+    let exit_path = jdir.join(format!("{job_id}.exit"));
+    let meta_path = jdir.join(format!("{job_id}.json"));
+
+    let log_out = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(&log_path)
+        .with_context(|| format!("failed to open log {}", log_path.display()))?;
+    let log_err = log_out.try_clone()?;
+
+    // Run inside a subshell that writes the final exit status atomically to exit_path.
+    let wrapped_cmd = format!(
+        "{{ {command} ; }}; __ec=$?; printf '%s\\n' \"$__ec\" > '{}'",
+        exit_path.display().to_string().replace('\'', "'\\''")
+    );
+
+    let mut cmd = Command::new("zsh");
+    cmd.arg("-lc")
+        .arg(&wrapped_cmd)
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(log_out))
+        .stderr(Stdio::from(log_err))
+        .process_group(0);
+
+    if let Some(env_map) = extra_env {
+        for (k, v) in env_map {
+            if let Some(s) = v.as_str() {
+                cmd.env(k, s);
+            }
+        }
+    }
+
+    let mut child = cmd.spawn().context("failed to spawn zsh process group")?;
+    let pid = child.id();
+
+    let rec = JobRecord {
+        job_id: job_id.clone(),
+        pid,
+        command: command.to_string(),
+        cwd: cwd.display().to_string(),
+        log_path: log_path.display().to_string(),
+        exit_path: exit_path.display().to_string(),
+        started_at: chrono::Utc::now().to_rfc3339(),
+    };
+    fs::write(&meta_path, serde_json::to_string_pretty(&rec)?)?;
+
+    let budget = Duration::from_millis(wait_ms.unwrap_or(DEFAULT_WAIT_MS).clamp(1_000, MAX_WAIT_MS));
+    let start = Instant::now();
+    let mut finished_code: Option<i32> = None;
+
+    loop {
+        if let Ok(Some(status)) = child.try_wait() {
+            finished_code = status.code().or_else(|| read_exit_code(&exit_path)).or(Some(0));
+            break;
+        }
+        if start.elapsed() >= budget {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(40));
+    }
+
+    let raw_tail = read_log_tail(&log_path, INLINE_OUTPUT_CAP);
+    let safe_tail = wrap_untrusted_tool_result("sh_exec", &raw_tail);
+
+    if let Some(code) = finished_code {
+        Ok(ExecOutcome {
+            status: "completed".to_string(),
+            job_id,
+            pid,
+            exit_code: Some(code),
+            output: safe_tail,
+            log_path: log_path.display().to_string(),
+        })
+    } else {
+        Ok(ExecOutcome {
+            status: "running".to_string(),
+            job_id,
+            pid,
+            exit_code: None,
+            output: safe_tail,
+            log_path: log_path.display().to_string(),
+        })
+    }
+}
+
+pub fn job_status(data_dir: &Path, job_id: &str, tail_chars: usize) -> Result<ExecOutcome> {
+    let meta_path = jobs_dir(data_dir).join(format!("{job_id}.json"));
+    let raw = fs::read_to_string(&meta_path)
+        .with_context(|| format!("Unknown job_id '{job_id}'"))?;
+    let rec: JobRecord = serde_json::from_str(&raw)?;
+    let exit_code = read_exit_code(Path::new(&rec.exit_path));
+    let alive = exit_code.is_none() && is_pid_alive(rec.pid);
+    let output = wrap_untrusted_tool_result(
+        "sh_job",
+        &read_log_tail(Path::new(&rec.log_path), tail_chars.clamp(500, 16_000)),
+    );
+
+    Ok(ExecOutcome {
+        status: if alive { "running" } else { "completed" }.to_string(),
+        job_id: rec.job_id,
+        pid: rec.pid,
+        exit_code,
+        output,
+        log_path: rec.log_path,
+    })
+}
+
+pub fn job_list(data_dir: &Path) -> Vec<serde_json::Value> {
+    let jdir = jobs_dir(data_dir);
+    let Ok(entries) = fs::read_dir(&jdir) else {
+        return Vec::new();
+    };
+    let mut recs: Vec<JobRecord> = entries
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("json"))
+        .filter_map(|p| fs::read_to_string(p).ok())
+        .filter_map(|s| serde_json::from_str(&s).ok())
+        .collect();
+    recs.sort_by(|a, b| b.started_at.cmp(&a.started_at));
+    recs.truncate(20);
+
+    recs.into_iter()
+        .map(|rec| {
+            let exit_code = read_exit_code(Path::new(&rec.exit_path));
+            let alive = exit_code.is_none() && is_pid_alive(rec.pid);
+            serde_json::json!({
+                "jobId": rec.job_id,
+                "pid": rec.pid,
+                "status": if alive { "running" } else { "completed" },
+                "exitCode": exit_code,
+                "command": rec.command,
+                "cwd": rec.cwd,
+                "startedAt": rec.started_at,
+                "logPath": rec.log_path,
+            })
+        })
+        .collect()
+}
+
+pub fn job_kill(data_dir: &Path, job_id: &str) -> Result<serde_json::Value> {
+    let meta_path = jobs_dir(data_dir).join(format!("{job_id}.json"));
+    let raw = fs::read_to_string(&meta_path)
+        .with_context(|| format!("Unknown job_id '{job_id}'"))?;
+    let rec: JobRecord = serde_json::from_str(&raw)?;
+    let pgid_arg = format!("-{}", rec.pid);
+
+    let _ = Command::new("/bin/kill")
+        .args(["-TERM", &pgid_arg])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+
+    std::thread::sleep(Duration::from_millis(250));
+    if is_pid_alive(rec.pid) {
+        let _ = Command::new("/bin/kill")
+            .args(["-KILL", &pgid_arg])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+
+    Ok(serde_json::json!({
+        "killed": true,
+        "jobId": rec.job_id,
+        "pgid": rec.pid,
+        "aliveAfterKill": is_pid_alive(rec.pid),
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fast_command_completes_inline() {
+        let tmp = std::env::temp_dir().join(format!("silicon-jobs-fast-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let res = exec_with_auto_background(&tmp, "echo hello_rust_job", &tmp, Some(5000), None)
+            .unwrap();
+        assert_eq!(res.status, "completed");
+        assert_eq!(res.exit_code, Some(0));
+        assert!(res.output.contains("hello_rust_job"));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn long_command_promotes_to_background_and_kills_pgid_cleanly() {
+        let tmp = std::env::temp_dir().join(format!("silicon-jobs-bg-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let res =
+            exec_with_auto_background(&tmp, "sleep 30", &tmp, Some(1000), None).unwrap();
+        assert_eq!(res.status, "running");
+        assert!(res.exit_code.is_none());
+
+        let st = job_status(&tmp, &res.job_id, 2000).unwrap();
+        assert_eq!(st.status, "running");
+
+        let killed = job_kill(&tmp, &res.job_id).unwrap();
+        assert_eq!(killed["killed"], true);
+        assert_eq!(killed["aliveAfterKill"], false);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn hardline_floor_blocks_before_spawning() {
+        let tmp = std::env::temp_dir().join(format!("silicon-jobs-safe-{}", std::process::id()));
+        fs::create_dir_all(&tmp).unwrap();
+        let res = exec_with_auto_background(&tmp, "rm -rf /", &tmp, Some(1000), None);
+        assert!(res.is_err());
+        let _ = fs::remove_dir_all(&tmp);
+    }
+}

@@ -1,17 +1,18 @@
 use crate::edit::apply_fuzzy_cascade;
+use crate::harness_state::default_data_dir;
+use crate::jobs::exec_with_auto_background;
 use crate::memory::LineageStore;
-use crate::safety::{check_hardline_floor, wrap_untrusted_tool_result};
+use crate::safety::check_hardline_floor;
 use crate::skills::SkillRegistry;
 use crate::types::ToolSpec;
 use anyhow::{Result, bail};
-use ignore::WalkBuilder;
+use ignore::{WalkBuilder, WalkState};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
-use std::time::Duration;
-use tokio::process::Command;
+use std::sync::{Arc, Mutex};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -138,12 +139,188 @@ pub fn core_tool_specs() -> Vec<ToolSpec> {
     ]
 }
 
-fn resolve_path(cwd: &Path, raw: &str) -> PathBuf {
+pub fn resolve_workspace_path(cwd: &Path, raw: &str) -> PathBuf {
+    if raw == "~" {
+        return std::env::var("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| cwd.to_path_buf());
+    }
+    if let Some(rest) = raw.strip_prefix("~/") {
+        let home = std::env::var("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| cwd.to_path_buf());
+        return home.join(rest);
+    }
     let p = Path::new(raw);
     if p.is_absolute() {
         p.to_path_buf()
     } else {
         cwd.join(p)
+    }
+}
+
+/// Streaming BufReader line reader — never loads multi-GB files into RAM.
+pub fn stream_read_file_lines(path: &Path, offset: usize, limit: usize) -> Result<String> {
+    let file = std::fs::File::open(path)?;
+    let reader = BufReader::new(file);
+    let mut lines = Vec::new();
+    let max_lines = limit.clamp(1, 800);
+    for (idx, line_res) in reader.lines().enumerate() {
+        if idx < offset {
+            continue;
+        }
+        if lines.len() >= max_lines {
+            break;
+        }
+        let line = line_res.unwrap_or_else(|_| "<non-utf8 line>".to_string());
+        lines.push(format!("{:4}: {line}", idx + 1));
+    }
+    Ok(truncate_output(lines.join("\n"), 16_000))
+}
+
+/// Lists directory entries cleanly with type and size.
+pub fn list_dir_entries(path: &Path, show_hidden: bool) -> Result<Vec<Value>> {
+    let mut entries = Vec::new();
+    for entry in std::fs::read_dir(path)?.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if !show_hidden && name.starts_with('.') {
+            continue;
+        }
+        let meta = entry.metadata().ok();
+        let kind = meta
+            .as_ref()
+            .map(|m| if m.is_dir() { "dir" } else if m.is_symlink() { "symlink" } else { "file" })
+            .unwrap_or("other");
+        let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+        entries.push(json!({ "name": name, "type": kind, "size": size }));
+    }
+    entries.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+    Ok(entries)
+}
+
+/// Multi-core `.gitignore`-aware regex search using `ignore::WalkBuilder::build_parallel()`.
+pub fn grep_search_parallel(root: &Path, pattern: &str, max_results: usize) -> Result<String> {
+    let re = Regex::new(pattern)?;
+    let cap = max_results.clamp(1, 200);
+    let hits: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+
+    WalkBuilder::new(root).build_parallel().run(|| {
+        let re = re.clone();
+        let hits = Arc::clone(&hits);
+        Box::new(move |entry_res| {
+            let Ok(entry) = entry_res else {
+                return WalkState::Continue;
+            };
+            if !entry.file_type().is_some_and(|ft| ft.is_file()) {
+                return WalkState::Continue;
+            }
+            if hits.lock().map(|h| h.len() >= cap).unwrap_or(true) {
+                return WalkState::Quit;
+            }
+            let fpath = entry.path();
+            let Ok(file) = std::fs::File::open(fpath) else {
+                return WalkState::Continue;
+            };
+            let reader = BufReader::new(file);
+            let mut local_hits = Vec::new();
+            for (idx, line_res) in reader.lines().enumerate() {
+                let Ok(line) = line_res else {
+                    break; // Skip binary files early
+                };
+                if re.is_match(&line) {
+                    local_hits.push(format!("{}:{}: {}", fpath.display(), idx + 1, line.trim_end()));
+                    if local_hits.len() >= 25 {
+                        break;
+                    }
+                }
+            }
+            if !local_hits.is_empty()
+                && let Ok(mut guard) = hits.lock()
+            {
+                for h in local_hits {
+                    if guard.len() >= cap {
+                        return WalkState::Quit;
+                    }
+                    guard.push(h);
+                }
+            }
+            WalkState::Continue
+        })
+    });
+
+    let collected = hits.lock().map(|g| g.clone()).unwrap_or_default();
+    if collected.is_empty() {
+        Ok("No matches found.".to_string())
+    } else {
+        Ok(truncate_output(collected.join("\n"), 12_000))
+    }
+}
+
+/// Safe filesystem operations (`mkdir`, `move`, `copy`, `delete`) with hardline root protection.
+pub fn execute_fs_op(
+    action: &str,
+    src: &Path,
+    dst: Option<&Path>,
+    overwrite: bool,
+    recursive: bool,
+) -> Result<Value> {
+    let home = std::env::var("HOME").ok().map(PathBuf::from);
+    let is_protected_root = |p: &Path| {
+        p == Path::new("/") || home.as_ref().is_some_and(|h| p == h.as_path())
+    };
+
+    match action {
+        "mkdir" => {
+            std::fs::create_dir_all(src)?;
+            Ok(json!({ "ok": true, "created": src.display().to_string() }))
+        }
+        "delete" => {
+            if is_protected_root(src) {
+                bail!("Refusing to delete protected root path: {}", src.display());
+            }
+            if !src.exists() {
+                bail!("Path not found: {}", src.display());
+            }
+            if src.is_dir() {
+                if recursive {
+                    std::fs::remove_dir_all(src)?;
+                } else {
+                    std::fs::remove_dir(src)?;
+                }
+            } else {
+                std::fs::remove_file(src)?;
+            }
+            Ok(json!({ "ok": true, "deleted": src.display().to_string() }))
+        }
+        "move" => {
+            let target = dst.ok_or_else(|| anyhow::anyhow!("destination required for move"))?;
+            if is_protected_root(src) {
+                bail!("Refusing to move protected root path: {}", src.display());
+            }
+            if target.exists() && !overwrite {
+                bail!("Destination already exists: {}", target.display());
+            }
+            if let Some(p) = target.parent() {
+                std::fs::create_dir_all(p)?;
+            }
+            std::fs::rename(src, target)?;
+            Ok(json!({ "ok": true, "moved": target.display().to_string() }))
+        }
+        "copy" => {
+            let target = dst.ok_or_else(|| anyhow::anyhow!("destination required for copy"))?;
+            if target.exists() && !overwrite {
+                bail!("Destination already exists: {}", target.display());
+            }
+            if let Some(p) = target.parent() {
+                std::fs::create_dir_all(p)?;
+            }
+            if src.is_dir() {
+                bail!("Recursive directory copy not supported via fs_op; use sh_exec cp -R");
+            }
+            std::fs::copy(src, target)?;
+            Ok(json!({ "ok": true, "copied": target.display().to_string() }))
+        }
+        other => bail!("Unknown fs_op action '{other}'"),
     }
 }
 
@@ -176,23 +353,15 @@ pub async fn execute_core_tool(
     match name {
         "read_file" => {
             let raw_path = args["path"].as_str().unwrap_or("");
-            let path = resolve_path(cwd, raw_path);
+            let path = resolve_workspace_path(cwd, raw_path);
             let offset = args["offset"].as_u64().unwrap_or(0) as usize;
             let limit = args["limit"].as_u64().unwrap_or(200).min(800) as usize;
-            let content = tokio::fs::read_to_string(&path).await?;
-            let lines: Vec<String> = content
-                .lines()
-                .enumerate()
-                .skip(offset)
-                .take(limit)
-                .map(|(i, l)| format!("{:4}: {l}", i + 1))
-                .collect();
-            Ok(truncate_output(lines.join("\n"), 16_000))
+            stream_read_file_lines(&path, offset, limit)
         }
         "write_file" => {
             let raw_path = args["path"].as_str().unwrap_or("");
             let content = args["content"].as_str().unwrap_or("");
-            let path = resolve_path(cwd, raw_path);
+            let path = resolve_workspace_path(cwd, raw_path);
             if let Some(parent) = path.parent() {
                 tokio::fs::create_dir_all(parent).await?;
             }
@@ -203,7 +372,7 @@ pub async fn execute_core_tool(
             let raw_path = args["path"].as_str().unwrap_or("");
             let old = args["old_string"].as_str().unwrap_or("");
             let new = args["new_string"].as_str().unwrap_or("");
-            let path = resolve_path(cwd, raw_path);
+            let path = resolve_workspace_path(cwd, raw_path);
             let current = tokio::fs::read_to_string(&path).await?;
             let res = apply_fuzzy_cascade(&current, old, new)?;
             tokio::fs::write(&path, &res.updated_content).await?;
@@ -215,37 +384,12 @@ pub async fn execute_core_tool(
         }
         "grep_search" => {
             let pattern = args["pattern"].as_str().unwrap_or("");
-            let root = resolve_path(cwd, args["path"].as_str().unwrap_or("."));
-            let re = Regex::new(pattern)?;
-            let mut hits = Vec::new();
-            for entry in WalkBuilder::new(&root).build().flatten() {
-                if !entry.file_type().is_some_and(|ft| ft.is_file()) {
-                    continue;
-                }
-                let fpath = entry.path().to_path_buf();
-                if let Ok(text) = std::fs::read_to_string(&fpath) {
-                    for (idx, line) in text.lines().enumerate() {
-                        if re.is_match(line) {
-                            hits.push(format!("{}:{}: {}", fpath.display(), idx + 1, line.trim_end()));
-                            if hits.len() >= 50 {
-                                break;
-                            }
-                        }
-                    }
-                }
-                if hits.len() >= 50 {
-                    break;
-                }
-            }
-            if hits.is_empty() {
-                Ok("No matches found.".to_string())
-            } else {
-                Ok(truncate_output(hits.join("\n"), 12_000))
-            }
+            let root = resolve_workspace_path(cwd, args["path"].as_str().unwrap_or("."));
+            grep_search_parallel(&root, pattern, 50)
         }
         "glob_files" => {
             let filter = args["filter"].as_str().unwrap_or("").to_lowercase();
-            let root = resolve_path(cwd, args["path"].as_str().unwrap_or("."));
+            let root = resolve_workspace_path(cwd, args["path"].as_str().unwrap_or("."));
             let mut files = Vec::new();
             for entry in WalkBuilder::new(&root).build().flatten() {
                 if !entry.file_type().is_some_and(|ft| ft.is_file()) {
@@ -266,23 +410,9 @@ pub async fn execute_core_tool(
             if let Err(reason) = check_hardline_floor(cmd_str) {
                 bail!("{reason}");
             }
-            let output = tokio::time::timeout(
-                Duration::from_secs(60),
-                Command::new("zsh")
-                    .arg("-lc")
-                    .arg(cmd_str)
-                    .current_dir(cwd)
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::piped())
-                    .output(),
-            )
-            .await
-            .map_err(|_| anyhow::anyhow!("bash command timed out after 60s"))??;
-            let code = output.status.code().unwrap_or(-1);
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            let raw = format!("exit={code}\nstdout:\n{stdout}\nstderr:\n{stderr}");
-            Ok(wrap_untrusted_tool_result("bash", &truncate_output(raw, 12_000)))
+            let outcome =
+                exec_with_auto_background(&default_data_dir(), cmd_str, cwd, Some(25_000), None)?;
+            Ok(serde_json::to_string_pretty(&outcome)?)
         }
         "session_search" => {
             let q = args["query"].as_str().unwrap_or("");

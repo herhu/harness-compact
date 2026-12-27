@@ -2,6 +2,7 @@ pub mod agent;
 pub mod contracts;
 pub mod edit;
 pub mod harness_state;
+pub mod jobs;
 pub mod kv;
 pub mod llm;
 pub mod lms_import;
