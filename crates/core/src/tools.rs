@@ -1,5 +1,5 @@
 use crate::edit::apply_fuzzy_cascade;
-use crate::harness_state::default_data_dir;
+use crate::harness_state::{default_data_dir, is_sensitive_path};
 use crate::jobs::exec_with_auto_background;
 use crate::memory::LineageStore;
 use crate::safety::check_hardline_floor;
@@ -218,6 +218,14 @@ pub fn grep_search_parallel(root: &Path, pattern: &str, max_results: usize) -> R
                 return WalkState::Quit;
             }
             let fpath = entry.path();
+            if is_sensitive_path(&fpath.to_string_lossy()) {
+                return WalkState::Continue;
+            }
+            if let Ok(canon) = std::fs::canonicalize(fpath)
+                && is_sensitive_path(&canon.to_string_lossy())
+            {
+                return WalkState::Continue;
+            }
             let Ok(file) = std::fs::File::open(fpath) else {
                 return WalkState::Continue;
             };
@@ -428,5 +436,25 @@ pub async fn execute_core_tool(
             }
         }
         other => bail!("Unknown core tool '{other}'"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn grep_search_parallel_skips_sensitive_secret_files() {
+        let tmp = std::env::temp_dir().join(format!("silicon-grep-sec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(tmp.join("main.rs"), "const PUBLIC_TOKEN: &str = \"NEEDLE_OK\";\n").unwrap();
+        std::fs::write(tmp.join(".env"), "API_SECRET=NEEDLE_SECRET_LEAK\n").unwrap();
+        std::fs::write(tmp.join("credentials.json"), "{\"secret\":\"NEEDLE_SECRET_LEAK\"}\n").unwrap();
+
+        let hits = grep_search_parallel(&tmp, "NEEDLE_", 50).unwrap();
+        assert!(hits.contains("NEEDLE_OK"));
+        assert!(!hits.contains("NEEDLE_SECRET_LEAK"));
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

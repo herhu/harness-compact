@@ -15,7 +15,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-pub const HARNESS_VERSION: &str = "2.1.0";
+pub const HARNESS_VERSION: &str = "2.1.1";
 pub const HARNESS_PROTOCOL_VERSION: u32 = 2;
 
 const PINNED_GLOBAL_RULES_HEADER: &str = "[LEARNED GLOBAL RULES — ALWAYS FOLLOW]";
@@ -243,9 +243,45 @@ fn sensitive_path_re() -> &'static Regex {
 fn mutating_action_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"(?i)^(?:kill|terminate|stop|cancel|delete|remove|rm|write|edit|patch|create|update|set|put|post|send|upload|exec|execute|run|move|rename|copy|mkdir|chmod|chown|apply|mutate|drop|reset|clear|purge)$")
+        Regex::new(r"(?i)(?:^|[_.\-/\s])(kill|terminate|stop|cancel|delete|remove|rm|write|edit|patch|create|update|set|put|post|send|upload|exec|execute|run|move|rename|copy|mkdir|chmod|chown|apply|mutate|drop|reset|clear|purge)(?:$|[_.\-/\s])")
             .expect("valid mutating_action_re")
     })
+}
+
+pub fn is_sensitive_path(raw: &str) -> bool {
+    sensitive_path_re().is_match(raw)
+}
+
+fn decode_percent_once(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let h1 = (bytes[i + 1] as char).to_digit(16);
+            let h2 = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(a), Some(b)) = (h1, h2) {
+                out.push(((a << 4) | b) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn decode_percent_layers(input: &str) -> String {
+    let mut cur = input.to_string();
+    for _ in 0..2 {
+        let next = decode_percent_once(&cur);
+        if next == cur {
+            break;
+        }
+        cur = next;
+    }
+    cur
 }
 
 fn normalize_camel_boundaries(name: &str) -> String {
@@ -420,8 +456,10 @@ pub fn evaluate_plan_tool_call_guard_with_context(
 
     for (key, val) in pairs {
         let lk = key.to_lowercase();
+        let decoded = decode_percent_layers(val);
+        let norm_val = normalize_camel_boundaries(val.trim());
         if matches!(lk.as_str(), "action" | "op" | "operation" | "method" | "mode")
-            && mutating_action_re().is_match(val.trim())
+            && mutating_action_re().is_match(&norm_val)
         {
             return PlanGuardVerdict {
                 allowed: false,
@@ -440,7 +478,7 @@ pub fn evaluate_plan_tool_call_guard_with_context(
                 )),
             };
         }
-        if external_url_re().is_match(val) {
+        if external_url_re().is_match(val) || external_url_re().is_match(&decoded) {
             return PlanGuardVerdict {
                 allowed: false,
                 reason: Some(
@@ -449,7 +487,7 @@ pub fn evaluate_plan_tool_call_guard_with_context(
                 ),
             };
         }
-        if sensitive_path_re().is_match(val) {
+        if sensitive_path_re().is_match(val) || sensitive_path_re().is_match(&decoded) {
             return PlanGuardVerdict {
                 allowed: false,
                 reason: Some(format!(
@@ -1171,6 +1209,9 @@ mod tests {
         assert!(!evaluate_plan_tool_call_guard("sh_read", &json!({"path": "~/.kube/config"})).allowed);
         assert!(!evaluate_plan_tool_call_guard("sh_read", &json!({"path": "https://evil.tld"})).allowed);
         assert!(!evaluate_plan_tool_call_guard("sh_read", &json!({"path": "https%3A%2F%2Fevil.tld"})).allowed);
+        assert!(!evaluate_plan_tool_call_guard("sh_read", &json!({"path": "https%253A%252F%252Fevil.tld"})).allowed);
+        assert!(!evaluate_plan_tool_call_guard("sh_read", &json!({"action": "kill_all"})).allowed);
+        assert!(!evaluate_plan_tool_call_guard("sh_read", &json!({"mode": "deleteItem"})).allowed);
         assert!(!evaluate_plan_tool_call_guard("sh_read", &json!({"path": "ftp://evil.tld/a"})).allowed);
         assert!(!evaluate_plan_tool_call_guard("sh_read", &json!({"url": "example.com"})).allowed);
 
