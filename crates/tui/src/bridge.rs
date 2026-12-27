@@ -1,8 +1,10 @@
 use anyhow::Result;
 use chrono::Local;
 use serde::{Deserialize, Serialize};
+use silicon_core::audit::{append_audit_entry, verify_audit_chain};
 use silicon_core::contracts::{CompactConfig, TokenBudget, estimate_messages_tokens};
 use silicon_core::edit::apply_fuzzy_cascade;
+use silicon_core::sandbox::detect_sandbox_status;
 use silicon_core::harness_state::{
     HARNESS_PROTOCOL_VERSION, HARNESS_VERSION, PendingLearnProposal, PlanStatus, add_rule_scoped,
     approve_active_plan_scoped, clear_active_plan_scoped, clear_all_rules_scoped,
@@ -269,6 +271,20 @@ pub enum HarnessRpcRequest {
     Cancel {
         target_id: String,
     },
+    SandboxStatus,
+    AuditAppend {
+        scope_id: String,
+        event: String,
+        tool: String,
+        capability: String,
+        verdict: String,
+        reason: String,
+        #[serde(default)]
+        redactions: usize,
+    },
+    AuditVerify {
+        scope_id: String,
+    },
     PlanLoad {
         #[serde(default)]
         scope_id: Option<String>,
@@ -422,6 +438,31 @@ fn execute_sync_rpc(data_dir: &Path, req: HarnessRpcRequest) -> Result<serde_jso
             "cancelled": false,
             "targetId": target_id,
         }),
+        HarnessRpcRequest::SandboxStatus => serde_json::to_value(detect_sandbox_status())?,
+        HarnessRpcRequest::AuditAppend {
+            scope_id,
+            event,
+            tool,
+            capability,
+            verdict,
+            reason,
+            redactions,
+        } => {
+            let entry = append_audit_entry(
+                data_dir,
+                &scope_id,
+                &event,
+                &tool,
+                &capability,
+                &verdict,
+                &reason,
+                redactions,
+            )?;
+            serde_json::to_value(entry)?
+        }
+        HarnessRpcRequest::AuditVerify { scope_id } => {
+            serde_json::to_value(verify_audit_chain(data_dir, &scope_id))?
+        }
         HarnessRpcRequest::PlanLoad { scope_id } => serde_json::json!({
             "plan": load_active_plan_scoped(data_dir, scope_id.as_deref()),
         }),

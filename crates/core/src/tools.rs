@@ -2,6 +2,7 @@ use crate::edit::apply_fuzzy_cascade;
 use crate::harness_state::{default_data_dir, is_sensitive_path};
 use crate::jobs::exec_with_auto_background;
 use crate::memory::LineageStore;
+use crate::redact::redact_secrets;
 use crate::safety::check_hardline_floor;
 use crate::skills::SkillRegistry;
 use crate::types::ToolSpec;
@@ -175,7 +176,9 @@ pub fn stream_read_file_lines(path: &Path, offset: usize, limit: usize) -> Resul
         let line = line_res.unwrap_or_else(|_| "<non-utf8 line>".to_string());
         lines.push(format!("{:4}: {line}", idx + 1));
     }
-    Ok(truncate_output(lines.join("\n"), 16_000))
+    let joined = lines.join("\n");
+    let redacted = redact_secrets(&joined).redacted_text;
+    Ok(truncate_output(redacted, 16_000))
 }
 
 /// Lists directory entries cleanly with type and size.
@@ -260,7 +263,8 @@ pub fn grep_search_parallel(root: &Path, pattern: &str, max_results: usize) -> R
     if collected.is_empty() {
         Ok("No matches found.".to_string())
     } else {
-        Ok(truncate_output(collected.join("\n"), 12_000))
+        let redacted = redact_secrets(&collected.join("\n")).redacted_text;
+        Ok(truncate_output(redacted, 12_000))
     }
 }
 

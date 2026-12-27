@@ -1,4 +1,5 @@
 pub mod agent;
+pub mod audit;
 pub mod contracts;
 pub mod edit;
 pub mod harness_state;
@@ -7,7 +8,9 @@ pub mod kv;
 pub mod llm;
 pub mod lms_import;
 pub mod memory;
+pub mod redact;
 pub mod safety;
+pub mod sandbox;
 pub mod session;
 pub mod silicon;
 pub mod skills;

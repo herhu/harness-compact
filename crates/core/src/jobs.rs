@@ -6,6 +6,7 @@
 //! - Auto-promotes commands running past `wait_ms` (default 20s, safely under LM Studio's
 //!   60s MCP wall) to background jobs, returning partial output tail + `job_id`.
 
+use crate::redact::redact_secrets;
 use crate::safety::{check_hardline_floor, wrap_untrusted_tool_result};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -198,6 +199,27 @@ pub async fn exec_with_auto_background_async(
         .with_context(|| format!("failed to spawn {shell} process group"))?;
     let pid = child.id().unwrap_or(0);
 
+    // Guard ensures that if this Tokio task is aborted via `op: "cancel"` while waiting inline,
+    // the spawned process group is immediately terminated with zero orphan processes.
+    struct CancelPgidGuard {
+        pid: u32,
+        armed: bool,
+    }
+    impl Drop for CancelPgidGuard {
+        fn drop(&mut self) {
+            if self.armed && self.pid > 0 {
+                let pgid_arg = format!("-{}", self.pid);
+                let kill_bin = resolve_bin(&["/bin/kill", "/usr/bin/kill"], "kill");
+                let _ = Command::new(kill_bin)
+                    .args(["-KILL", &pgid_arg])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
+        }
+    }
+    let mut cancel_guard = CancelPgidGuard { pid, armed: true };
+
     let rec = JobRecord {
         job_id: job_id.clone(),
         pid,
@@ -215,9 +237,12 @@ pub async fn exec_with_auto_background_async(
         Ok(Err(_)) => read_exit_code(&exit_path).or(Some(1)),
         Err(_) => None, // Timed out waiting inline -> stays alive in background PGID
     };
+    // Disarm cancel guard once wait returns normally (either completed or intentionally promoted to background)
+    cancel_guard.armed = false;
 
     let raw_tail = read_log_tail(&log_path, INLINE_OUTPUT_CAP);
-    let safe_tail = wrap_untrusted_tool_result("sh_exec", &raw_tail);
+    let scrubbed = redact_secrets(&raw_tail).redacted_text;
+    let safe_tail = wrap_untrusted_tool_result("sh_exec", &scrubbed);
 
     if let Some(code) = finished_code {
         Ok(ExecOutcome {
