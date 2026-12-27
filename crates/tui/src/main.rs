@@ -1,5 +1,6 @@
 mod acp;
 mod bridge;
+mod mcp_server;
 mod serve;
 
 use anyhow::{Context, Result};
@@ -85,6 +86,10 @@ struct Cli {
     /// Run persistent Tokio kqueue multi-threaded NDJSON daemon for parallel tool execution
     #[arg(long, default_value_t = false)]
     daemon: bool,
+
+    /// Run as a standard MCP stdio JSON-RPC 2.0 server (for Bionic, Claude Code, Codex, Cursor)
+    #[arg(long, default_value_t = false)]
+    mcp: bool,
 
     /// Compaction knob 1: auto-compact enabled
     #[arg(long, default_value_t = true)]
@@ -258,6 +263,9 @@ async fn main() -> Result<()> {
     }
     if cli.daemon {
         return bridge::run_harness_daemon().await;
+    }
+    if cli.mcp {
+        return mcp_server::run_mcp_stdio_server().await;
     }
 
     let cwd = std::env::current_dir()?;

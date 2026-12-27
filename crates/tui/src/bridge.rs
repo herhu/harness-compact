@@ -484,8 +484,8 @@ pub enum HarnessRpcRequest {
     },
 }
 
-/// Executes one `HarnessRpcRequest` cleanly (shared by both `--harness-rpc` and `--daemon`).
-fn execute_sync_rpc(data_dir: &Path, req: HarnessRpcRequest) -> Result<serde_json::Value> {
+/// Executes one `HarnessRpcRequest` cleanly (shared by `--harness-rpc`, `--daemon`, and `--mcp`).
+pub(crate) fn execute_sync_rpc(data_dir: &Path, req: HarnessRpcRequest) -> Result<serde_json::Value> {
     let val = match req {
         HarnessRpcRequest::Ping => serde_json::json!({
             "version": HARNESS_VERSION,
