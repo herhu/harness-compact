@@ -15,7 +15,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-pub const HARNESS_VERSION: &str = "3.0.0";
+pub const HARNESS_VERSION: &str = "3.0.1";
 pub const HARNESS_PROTOCOL_VERSION: u32 = 3;
 
 const PINNED_GLOBAL_RULES_HEADER: &str = "[LEARNED GLOBAL RULES — ALWAYS FOLLOW]";
@@ -230,7 +230,8 @@ fn readonly_tool_re() -> &'static Regex {
 fn external_url_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r#"(?i)(?:(?:^|[\s'"(\[<])//[^\s/]+\.[^\s]+|(?:\b[a-z][a-z0-9+.-]{1,15}://)|(?:\b(?:data|javascript|vbscript|mailto|tel|blob|about|chrome|file|gopher|dict|ldap|ldaps|ssh|ftp|ftps|ws|wss|http|https):))"#)
+        // Blocks BOTH dotless protocol-relative (`//localhost/admin`) AND any-scheme URLs with or without `//` (`urn:x`, `custom:payload`, `http://...`)
+        Regex::new(r#"(?i)(?:(?:^|[\s'"(\[<])//[^\s/]+|(?:\b[a-z][a-z0-9+.-]{1,15}://)|(?:(?:^|[\s'"(\[<])[a-z][a-z0-9+.-]{1,15}:[^\s]+))"#)
             .expect("valid external_url_re")
     })
 }
@@ -474,8 +475,9 @@ pub fn evaluate_plan_tool_call_guard_with_context(
         }
     }
 
-    let is_path_reading_tool = matches!(tool_name, "sh_read" | "sh_grep");
-    if is_path_reading_tool && workspace_root.is_none() {
+    // Fail closed when workspace_root is absent for ALL path/external tools (only sh_skill & sh_job exempt)
+    let requires_workspace = !matches!(tool_name, "sh_skill" | "sh_job");
+    if requires_workspace && workspace_root.is_none() {
         return PlanGuardVerdict {
             allowed: false,
             reason: Some(format!(
@@ -1293,8 +1295,12 @@ mod tests {
         assert!(!evaluate_plan_tool_call_guard("sh_read", &json!({"path": "https%3A%2F%2Fevil.tld"})).allowed);
         assert!(!evaluate_plan_tool_call_guard("sh_read", &json!({"path": "https%253A%252F%252Fevil.tld"})).allowed);
         assert!(!evaluate_plan_tool_call_guard("sh_read", &json!({"path": "//evil.tld/exfil"})).allowed);
+        assert!(!evaluate_plan_tool_call_guard("sh_read", &json!({"path": "//localhost/admin"})).allowed);
+        assert!(!evaluate_plan_tool_call_guard("sh_read", &json!({"path": "urn:internal:secret"})).allowed);
+        assert!(!evaluate_plan_tool_call_guard("sh_read", &json!({"path": "customscheme:payload"})).allowed);
         assert!(!evaluate_plan_tool_call_guard("sh_read", &json!({"path": "javascript:alert(1)"})).allowed);
         assert!(!evaluate_plan_tool_call_guard("sh_read", &json!({"path": "src/main.rs"})).allowed); // missing workspaceRoot fails closed!
+        assert!(!evaluate_plan_tool_call_guard_with_context("readFile", &json!({"path": "src/main.rs"}), None, &["readFile".to_string()]).allowed);
         assert!(!evaluate_plan_tool_call_guard("sh_read", &json!({"action": "kill_all"})).allowed);
         assert!(!evaluate_plan_tool_call_guard("sh_read", &json!({"mode": "deleteItem"})).allowed);
         assert!(!evaluate_plan_tool_call_guard("sh_read", &json!({"path": "ftp://evil.tld/a"})).allowed);
@@ -1395,6 +1401,14 @@ mod tests {
             let proto_rel = format!("//{host}/{path_part}");
             let v2 = evaluate_plan_tool_call_guard_with_context("sh_read", &json!({"note": proto_rel}), Some(&ws), &[]);
             proptest::prop_assert!(!v2.allowed);
+
+            let dotless_proto = format!("//intranet/{path_part}");
+            let v3 = evaluate_plan_tool_call_guard_with_context("sh_read", &json!({"note": dotless_proto}), Some(&ws), &[]);
+            proptest::prop_assert!(!v3.allowed);
+
+            let no_slash_scheme = format!("{scheme}:{path_part}");
+            let v4 = evaluate_plan_tool_call_guard_with_context("sh_read", &json!({"note": no_slash_scheme}), Some(&ws), &[]);
+            proptest::prop_assert!(!v4.allowed);
         }
     }
 
