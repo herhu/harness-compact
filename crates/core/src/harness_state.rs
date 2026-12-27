@@ -81,9 +81,22 @@ fn mutating_tool_re() -> &'static Regex {
 fn readonly_tool_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"(?i)(?:^|[_.\-/])(read|get|list|ls|find|search|grep|glob|inspect|view|show|cat|stat|info|status|describe|analyze|disassemble|decompile|xref|xrefs|strings|symbols|functions|sections|headers|check|verify|diff|log|logs|fetch|query|lookup|resolve|decode|count|tree|outline|schema|ping|version|help|dump|peek|ps|whoami)(?:$|[_.\-/])")
+        Regex::new(r"(?i)(?:^|[_.\-/])(read|get|list|ls|find|search|grep|glob|job|inspect|view|show|cat|stat|info|status|describe|analyze|disassemble|decompile|xref|xrefs|strings|symbols|functions|sections|headers|check|verify|diff|log|logs|decode|count|tree|outline|schema|version|help|dump|peek|ps)(?:$|[_.\-/])")
             .expect("valid readonly_tool_re")
     })
+}
+
+fn normalize_camel_boundaries(name: &str) -> String {
+    let mut out = String::with_capacity(name.len() + 8);
+    let mut prev_lower_or_digit = false;
+    for ch in name.chars() {
+        if ch.is_ascii_uppercase() && prev_lower_or_digit {
+            out.push('_');
+        }
+        out.push(ch);
+        prev_lower_or_digit = ch.is_ascii_lowercase() || ch.is_ascii_digit();
+    }
+    out
 }
 
 /// Fail-closed read-only tool gate for `/plan` mode:
@@ -92,8 +105,9 @@ pub fn filter_read_only_tool_names(tool_names: &[String]) -> (Vec<String>, Vec<S
     let mut allowed = Vec::new();
     let mut blocked = Vec::new();
     for name in tool_names {
-        let is_mut = mutating_tool_re().is_match(name);
-        let is_ro = readonly_tool_re().is_match(name);
+        let normalized = normalize_camel_boundaries(name);
+        let is_mut = mutating_tool_re().is_match(&normalized);
+        let is_ro = readonly_tool_re().is_match(&normalized);
         if is_ro && !is_mut {
             allowed.push(name.clone());
         } else {
