@@ -26,7 +26,7 @@ A **pure-Rust, KV-cache-native, Rattle-contract-inspired** local AI agent harnes
 - `crates/tui` — Multi-mode `silicon-harness` binary (`v4.1.0`):
   - **60 FPS `ratatui` TUI** with live word-by-word streaming, `/` autocomplete palette, interactive `[y/a/n]` approval modal, and real-time Silicon KV/RAM/Swap HUD.
   - **`--daemon`** — persistent Tokio `kqueue` NDJSON daemon (`op: "compact"`, parallel tool execution, Hippocampal SQLite FTS5 Sleep Memory) powering the **`hernanhumana/silicon-harness`** LM Studio Desktop plugin.
-  - **`--mcp`** — zero-overhead standard MCP stdio JSON-RPC 2.0 server exposing **8 KV-safe Rust tools** (`sh_memory_recall`, `sh_memory_record`, `sh_memory_list`, `sh_exec`, `sh_job`, `sh_read`, `sh_grep`, `sh_edit`, 16 KB head+tail output cap, live `~/.silicon-harness/live-hud.json` telemetry for `SiliconNotch`) for **LM Studio Bionic**, Claude Code, Codex, and Cursor.
+  - **`--mcp [--memory-only]`** — zero-overhead standard MCP stdio JSON-RPC 2.0 server. Use **`--mcp --memory-only`** with **LM Studio Bionic** (3 zero-overlap shared SQLite FTS5 memory tools: `sh_memory_recall`, `sh_memory_record`, `sh_memory_list` — won't duplicate Bionic's built-in shell/file tools!), or plain `--mcp` for bare MCP clients (all 8 tools, 16 KB output cap). Emits telemetry strictly to `~/.silicon-harness/live-hud-bionic.json`.
   - **`--import-lms <chat.conversation.json>`** — rescues 100%-stuck LM Studio chats directly.
   - **`--acp`** — Agent Client Protocol stdio JSON-RPC server (Zed / JetBrains / meta-harnesses).
   - **`--serve 127.0.0.1:8787`** — OpenAI-compatible HTTP gateway (`/v1/chat/completions`, `/v1/compact`).
@@ -49,7 +49,7 @@ cargo build --release --bin silicon-harness
 Once built at `~/projects/harness-compact/target/release/silicon-harness`, the **`hernanhumana/silicon-harness`** LM Studio plugin auto-discovers it automatically (or set `SILICON_HARNESS_BIN=/path/to/silicon-harness`).
 
 ### 3. Power LM Studio Bionic / Any MCP Client (`--mcp`)
-Run `./target/release/silicon-harness --mcp` (or `bash ~/projects/silicon-harness/scripts/install-bionic-mcp.sh` to register it in Bionic's `extensions/plugins/mcp/silicon-harness/`). Both LM Studio Desktop and Bionic share `~/.silicon-harness/memory.sqlite` and update `~/.silicon-harness/live-hud.json` for `SiliconNotch.app`.
+Add `./target/release/silicon-harness` with args `--mcp --memory-only` inside **Bionic → Settings → MCP → `+ Add custom MCP`** (recommended: 3 shared memory tools, zero overlap with Bionic's built-in harness). Run `bash ~/projects/silicon-harness/scripts/install-bionic-mcp.sh` to install the companion Agent Skill (`~/.agents/skills/silicon-harness/SKILL.md`) and clean up any legacy plugin folder. Both LM Studio Desktop and Bionic share `~/.silicon-harness/memory.sqlite` (SQLite WAL) while isolating HUD files (`live-hud.json` vs `live-hud-bionic.json`).
 
 ### 3. Launch the 60 FPS Standalone Rust TUI (or Rescue a 100%-Stuck Chat)
 ```bash

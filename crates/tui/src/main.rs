@@ -91,6 +91,10 @@ struct Cli {
     #[arg(long, default_value_t = false)]
     mcp: bool,
 
+    /// With --mcp: expose only the 3 shared Hippocampal memory tools (recommended for Bionic to avoid duplicating built-in file/shell tools)
+    #[arg(long, default_value_t = false)]
+    memory_only: bool,
+
     /// Compaction knob 1: auto-compact enabled
     #[arg(long, default_value_t = true)]
     auto_compact: bool,
@@ -265,7 +269,7 @@ async fn main() -> Result<()> {
         return bridge::run_harness_daemon().await;
     }
     if cli.mcp {
-        return mcp_server::run_mcp_stdio_server().await;
+        return mcp_server::run_mcp_stdio_server(cli.memory_only).await;
     }
 
     let cwd = std::env::current_dir()?;

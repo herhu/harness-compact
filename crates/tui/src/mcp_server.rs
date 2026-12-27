@@ -75,52 +75,59 @@ fn update_live_hud(
     }
 }
 
-pub(crate) fn list_mcp_tools() -> Value {
-    json!({
-        "tools": [
-            {
-                "name": "sh_memory_recall",
-                "description": "Recall durable cross-session facts, decisions, and failed dead-ends shared with LM Studio (~1.4ms SQLite FTS5). Call at session start.",
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "query": { "type": "string", "description": "Search keywords or topic" },
-                        "scope_id": { "type": "string", "description": "Optional scope ID" },
-                        "workspace_root": { "type": "string", "description": "Optional project directory path" },
-                        "limit": { "type": "integer", "minimum": 1, "maximum": 30 },
-                        "max_chars": { "type": "integer", "minimum": 200, "maximum": 12000 }
-                    },
-                    "required": ["query"]
+fn is_memory_tool(name: &str) -> bool {
+    matches!(name, "sh_memory_recall" | "sh_memory_record" | "sh_memory_list")
+}
+
+pub(crate) fn list_mcp_tools(memory_only: bool) -> Value {
+    let mut tools = vec![
+        json!({
+            "name": "sh_memory_recall",
+            "description": "Recall durable cross-session facts, decisions, and failed dead-ends shared with LM Studio (~0.8ms SQLite FTS5). Call at session start.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "description": "Search keywords or topic" },
+                    "scope_id": { "type": "string", "description": "Optional scope ID" },
+                    "workspace_root": { "type": "string", "description": "Optional project directory path" },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 30 },
+                    "max_chars": { "type": "integer", "minimum": 200, "maximum": 12000 }
+                },
+                "required": ["query"]
+            }
+        }),
+        json!({
+            "name": "sh_memory_record",
+            "description": "Save a durable architecture decision, repo constraint, or failed dead-end into the shared SQLite FTS5 memory store (persists across Bionic & LM Studio).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "content": { "type": "string", "description": "Concise durable fact/decision/dead-end" },
+                    "kind": { "type": "string", "enum": ["fact", "decision", "dead_end"], "description": "Memory category (default: fact)" },
+                    "scope_id": { "type": "string", "description": "Optional scope ID" },
+                    "workspace_root": { "type": "string", "description": "Optional project directory path" },
+                    "file_path": { "type": "string", "description": "Optional related file path for automatic mtime invalidation" }
+                },
+                "required": ["content"]
+            }
+        }),
+        json!({
+            "name": "sh_memory_list",
+            "description": "List consolidated long-term memories in the shared Silicon Harness store.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "scope_id": { "type": "string" },
+                    "workspace_root": { "type": "string" },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 50 }
                 }
-            },
-            {
-                "name": "sh_memory_record",
-                "description": "Save a durable architecture decision, repo constraint, or failed dead-end into the shared SQLite FTS5 memory store (persists across Bionic & LM Studio).",
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "content": { "type": "string", "description": "Concise durable fact/decision/dead-end" },
-                        "kind": { "type": "string", "enum": ["fact", "decision", "dead_end"], "description": "Memory category (default: fact)" },
-                        "scope_id": { "type": "string", "description": "Optional scope ID" },
-                        "workspace_root": { "type": "string", "description": "Optional project directory path" },
-                        "file_path": { "type": "string", "description": "Optional related file path for automatic mtime invalidation" }
-                    },
-                    "required": ["content"]
-                }
-            },
-            {
-                "name": "sh_memory_list",
-                "description": "List consolidated long-term memories in the shared Silicon Harness store.",
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "scope_id": { "type": "string" },
-                        "workspace_root": { "type": "string" },
-                        "limit": { "type": "integer", "minimum": 1, "maximum": 50 }
-                    }
-                }
-            },
-            {
+            }
+        }),
+    ];
+
+    if !memory_only {
+        tools.extend([
+            json!({
                 "name": "sh_exec",
                 "description": "Run a shell command in its own process group (12-pattern safety floor, auto-backgrounds past 20s, 16KB KV-safe output cap).",
                 "inputSchema": {
@@ -133,8 +140,8 @@ pub(crate) fn list_mcp_tools() -> Value {
                     },
                     "required": ["command"]
                 }
-            },
-            {
+            }),
+            json!({
                 "name": "sh_job",
                 "description": "Inspect, tail logs, list, or kill background shell jobs started by sh_exec.",
                 "inputSchema": {
@@ -146,8 +153,8 @@ pub(crate) fn list_mcp_tools() -> Value {
                     },
                     "required": ["action"]
                 }
-            },
-            {
+            }),
+            json!({
                 "name": "sh_read",
                 "description": "Stream-read a bounded line range from a file (safe on huge files) or list a directory.",
                 "inputSchema": {
@@ -162,8 +169,8 @@ pub(crate) fn list_mcp_tools() -> Value {
                     },
                     "required": ["path"]
                 }
-            },
-            {
+            }),
+            json!({
                 "name": "sh_grep",
                 "description": "Parallel .gitignore-aware regex content search (capped at 16KB to protect KV cache).",
                 "inputSchema": {
@@ -176,8 +183,8 @@ pub(crate) fn list_mcp_tools() -> Value {
                     },
                     "required": ["pattern"]
                 }
-            },
-            {
+            }),
+            json!({
                 "name": "sh_edit",
                 "description": "9-stage FuzzyCascade snippet edit OR full atomic file write.",
                 "inputSchema": {
@@ -191,9 +198,11 @@ pub(crate) fn list_mcp_tools() -> Value {
                     },
                     "required": ["path"]
                 }
-            }
-        ]
-    })
+            }),
+        ]);
+    }
+
+    json!({ "tools": tools })
 }
 
 fn opt_str(args: &Value, key: &str) -> Option<String> {
@@ -310,7 +319,11 @@ fn dispatch_tool_sync(data_dir: &Path, name: &str, args: &Value) -> Result<(Valu
     Ok((val, mem_total))
 }
 
-pub(crate) async fn handle_mcp_message(data_dir: &Path, msg: &Value) -> Option<Value> {
+pub(crate) async fn handle_mcp_message(
+    data_dir: &Path,
+    msg: &Value,
+    memory_only: bool,
+) -> Option<Value> {
     let id = msg.get("id").cloned();
     let method = msg.get("method").and_then(|m| m.as_str()).unwrap_or("");
     let params = msg.get("params").cloned().unwrap_or_else(|| json!({}));
@@ -342,7 +355,7 @@ pub(crate) async fn handle_mcp_message(data_dir: &Path, msg: &Value) -> Option<V
         "tools/list" => json!({
             "jsonrpc": "2.0",
             "id": req_id,
-            "result": list_mcp_tools()
+            "result": list_mcp_tools(memory_only)
         }),
         "tools/call" => {
             let tool_name = params
@@ -350,6 +363,21 @@ pub(crate) async fn handle_mcp_message(data_dir: &Path, msg: &Value) -> Option<V
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .to_string();
+            if memory_only && !is_memory_tool(&tool_name) {
+                return Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "content": [{
+                            "type": "text",
+                            "text": format!(
+                                "Tool '{tool_name}' is disabled in --memory-only mode (use Bionic's built-in workspace tools)."
+                            )
+                        }],
+                        "isError": true
+                    }
+                }));
+            }
             let args = params
                 .get("arguments")
                 .cloned()
@@ -421,9 +449,9 @@ pub(crate) async fn handle_mcp_message(data_dir: &Path, msg: &Value) -> Option<V
     Some(response)
 }
 
-/// Runs a zero-overhead MCP stdio JSON-RPC 2.0 server (`silicon-harness --mcp`).
+/// Runs a zero-overhead MCP stdio JSON-RPC 2.0 server (`silicon-harness --mcp [--memory-only]`).
 /// Never prints logs to `stdout` — `stdout` carries exclusively JSON-RPC lines.
-pub async fn run_mcp_stdio_server() -> Result<()> {
+pub async fn run_mcp_stdio_server(memory_only: bool) -> Result<()> {
     let data_dir = default_data_dir();
     let mut reader = BufReader::new(tokio::io::stdin());
     let mut stdout = tokio::io::stdout();
@@ -479,7 +507,7 @@ pub async fn run_mcp_stdio_server() -> Result<()> {
             }
         };
 
-        if let Some(resp) = handle_mcp_message(&data_dir, &msg).await {
+        if let Some(resp) = handle_mcp_message(&data_dir, &msg, memory_only).await {
             let out = serde_json::to_string(&resp)?;
             stdout.write_all(out.as_bytes()).await?;
             stdout.write_all(b"\n").await?;
@@ -515,6 +543,7 @@ mod tests {
         let init = handle_mcp_message(
             &tmp,
             &json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} }),
+            false,
         )
         .await
         .unwrap();
@@ -523,6 +552,7 @@ mod tests {
         let list = handle_mcp_message(
             &tmp,
             &json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {} }),
+            false,
         )
         .await
         .unwrap();
@@ -543,6 +573,7 @@ mod tests {
                     }
                 }
             }),
+            false,
         )
         .await
         .unwrap();
@@ -562,6 +593,7 @@ mod tests {
                     }
                 }
             }),
+            false,
         )
         .await
         .unwrap();
@@ -572,6 +604,52 @@ mod tests {
         // Verify isolated live-hud-bionic.json was updated cleanly (never overwrites LM Studio live-hud.json)
         assert!(tmp.join("live-hud-bionic.json").exists());
         assert!(!tmp.join("live-hud.json").exists());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn memory_only_exposes_only_three_memory_tools_and_blocks_workspace_tools() {
+        let tmp = std::env::temp_dir().join(format!(
+            "silicon-mcp-memonly-test-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let list = handle_mcp_message(
+            &tmp,
+            &json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {} }),
+            true,
+        )
+        .await
+        .unwrap();
+        let tools = list["result"]["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 3);
+        let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
+        assert_eq!(
+            names,
+            vec!["sh_memory_recall", "sh_memory_record", "sh_memory_list"]
+        );
+
+        let blocked = handle_mcp_message(
+            &tmp,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": { "name": "sh_exec", "arguments": { "command": "echo hi" } }
+            }),
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(blocked["result"]["isError"], true);
+        assert!(
+            blocked["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("--memory-only")
+        );
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }
