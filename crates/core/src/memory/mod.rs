@@ -30,6 +30,12 @@ pub struct CompactionReport {
     pub latency_ms: f64,
     pub llm_calls: usize,
     pub used_emergency_rescue: bool,
+    #[serde(default)]
+    pub pruned_messages: usize,
+    #[serde(default)]
+    pub summarized_messages: usize,
+    #[serde(default)]
+    pub dropped_messages: usize,
     pub summary_preview: String,
 }
 
@@ -637,10 +643,24 @@ pub async fn run_compaction(
     };
 
     // Tier 3 Contract Enforcement: try_seal, or fallback to deterministic emergency_seal.
+    let pre_seal_len = candidate.len();
     let (sealed, used_emergency_rescue) = match BoundedPrompt::try_seal(candidate.clone(), budget) {
         Ok(b) => (b, false),
         Err(_) => (BoundedPrompt::emergency_seal(candidate, budget), true),
     };
+
+    let final_len = sealed.messages().len();
+    let pruned_messages = messages
+        .iter()
+        .zip(sealed.messages().iter())
+        .filter(|(a, b)| a.role == b.role && a.content.len() > b.content.len())
+        .count();
+    let summarized_messages = if llm_calls > 0 && messages.len() > pre_seal_len {
+        messages.len().saturating_sub(pre_seal_len)
+    } else {
+        0
+    };
+    let dropped_messages = messages.len().saturating_sub(final_len);
 
     let tokens_after = sealed.estimated_tokens();
     let report = CompactionReport {
@@ -650,6 +670,9 @@ pub async fn run_compaction(
         latency_ms: t0.elapsed().as_secs_f64() * 1000.0,
         llm_calls,
         used_emergency_rescue,
+        pruned_messages,
+        summarized_messages,
+        dropped_messages,
         summary_preview: summary_preview.chars().take(400).collect(),
     };
     (sealed, report)

@@ -11,11 +11,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashSet;
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-pub const HARNESS_VERSION: &str = "2.0.0";
+pub const HARNESS_VERSION: &str = "2.1.0";
 pub const HARNESS_PROTOCOL_VERSION: u32 = 2;
 
 const PINNED_GLOBAL_RULES_HEADER: &str = "[LEARNED GLOBAL RULES — ALWAYS FOLLOW]";
@@ -23,6 +23,9 @@ const PINNED_SCOPED_RULES_HEADER: &str = "[LEARNED PROJECT/CHAT RULES — ALWAYS
 const PINNED_PLAN_HEADER_DRAFT: &str = "[PINNED IMPLEMENTATION PLAN — DRAFT / READ-ONLY MODE]";
 const PINNED_PLAN_HEADER_APPROVED: &str = "[PINNED IMPLEMENTATION PLAN — APPROVED]";
 const MAX_INJECTED_RULES_CHARS: usize = 6_000;
+pub const MAX_SKILL_BYTES: u64 = 16_384;
+const MAX_STATE_BYTES: u64 = 262_144;
+const PLAN_NATIVE_ALLOWLIST: &[&str] = &["sh_read", "sh_grep", "sh_skill", "sh_job"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -100,31 +103,58 @@ pub fn default_data_dir() -> PathBuf {
     unified
 }
 
+fn read_file_bounded(path: &Path, max_bytes: u64) -> anyhow::Result<String> {
+    let f = File::open(path)?;
+    let mut buf = Vec::new();
+    f.take(max_bytes + 1).read_to_end(&mut buf)?;
+    let truncated = buf.len() as u64 > max_bytes;
+    if truncated {
+        buf.truncate(max_bytes as usize);
+    }
+    let mut text = String::from_utf8_lossy(&buf).replace('\0', "");
+    if truncated {
+        text.push_str("\n...[truncated at byte budget]");
+    }
+    Ok(text)
+}
+
 fn migrate_legacy_if_needed(legacy: &Path, unified: &Path) {
     let sentinel = unified.join(".migrated-from-legacy");
     if sentinel.exists() || !legacy.exists() {
         return;
     }
-    let _ = fs::create_dir_all(unified);
+    if fs::create_dir_all(unified).is_err() {
+        return;
+    }
+    let mut had_error = false;
     for sub in ["plans", "memory"] {
         let src = legacy.join(sub);
         let dst = unified.join(sub);
-        if src.is_dir() && !dst.exists() {
-            let _ = copy_dir_recursive(&src, &dst);
+        if src.is_dir() && copy_dir_recursive(&src, &dst).is_err() {
+            had_error = true;
         }
     }
-    let _ = fs::write(sentinel, "migrated\n");
+    if !had_error {
+        let _ = write_file_atomic(&sentinel, "migrated\n");
+    }
 }
 
 fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
     fs::create_dir_all(dst)?;
-    for entry in fs::read_dir(src)?.flatten() {
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
         let ty = entry.file_type()?;
         let dst_path = dst.join(entry.file_name());
         if ty.is_dir() {
             copy_dir_recursive(&entry.path(), &dst_path)?;
         } else if ty.is_file() && !dst_path.exists() {
-            fs::copy(entry.path(), dst_path)?;
+            let tmp = dst_path.with_file_name(format!(
+                ".mig-{}-{}",
+                std::process::id(),
+                entry.file_name().to_string_lossy()
+            ));
+            fs::copy(entry.path(), &tmp)?;
+            fs::rename(&tmp, &dst_path)?;
         }
     }
     Ok(())
@@ -181,7 +211,7 @@ fn is_confined_to_dir(target: &Path, base: &Path) -> bool {
 fn mutating_tool_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"(?i)(?:^|[_.\-/])(exec|execute|bash|shell|terminal|run|cmd|command|write|edit|patch|delete|remove|rm|create|update|insert|drop|push|commit|deploy|install|uninstall|kill|stop|start|send|post|put|mutate|modify|apply|move|rename|mkdir|chmod|chown|set|add|trash|archive|upload|reset|format|eval|eval_js|click|type|submit|reboot|power|url|web|http|https|curl|wget|net|socket|dns|webhook|api|request|browser|navigate|download|fetch|query|lookup)(?:$|[_.\-/])")
+        Regex::new(r"(?i)(?:^|[_.\-/])(exec|execute|bash|shell|terminal|run|cmd|command|write|edit|patch|delete|remove|rm|create|update|insert|drop|push|commit|deploy|install|uninstall|kill|stop|start|send|post|put|mutate|modify|apply|move|rename|mkdir|chmod|chown|set|add|trash|archive|upload|reset|format|eval|eval_js|click|type|submit|reboot|power|url|uri|web|webpage|page|site|feed|remote|http|https|curl|wget|net|network|socket|dns|webhook|api|endpoint|proxy|request|browser|navigate|download|fetch|query|lookup|scrape|crawl|graphql|rest|rpc|sql|db|database|mail|email|slack|cloud|bucket|s3)(?:$|[_.\-/])")
             .expect("valid mutating_tool_re")
     })
 }
@@ -196,40 +226,74 @@ fn readonly_tool_re() -> &'static Regex {
 
 fn external_url_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?i)\bhttps?://").expect("valid external_url_re"))
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)(?:\b(?:https?|ftps?|wss?|ssh|file|gopher)://|\bdata:[^,\s]{0,64},|%3a%2f%2f)")
+            .expect("valid external_url_re")
+    })
 }
 
 fn sensitive_path_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"(?i)(?:^|[/\\])(\.env(?:\.[^/\\]+)?|\.ssh[/\\]?|id_rsa|id_ed25519|\.aws[/\\]credentials|\.lmstudio[/\\]credentials|\.npmrc|\.netrc|\.pypirc|secrets?\.ya?ml|credentials\.json)(?:$|[/\\])")
+        Regex::new(r"(?i)(?:^|[/\\])(\.env(?:\.[^/\\]+)?|\.ssh(?:[/\\]|$)|id_rsa(?:\.pub)?|id_ed25519(?:\.pub)?|\.aws(?:[/\\]|$)|\.kube[/\\]config|\.config[/\\]gcloud|\.docker[/\\]config\.json|\.lmstudio[/\\]credentials|\.git-credentials|\.pgpass|\.npmrc|\.netrc|\.pypirc|secrets?\.ya?ml|credentials\.json|keychain|[^/\\]+\.(?:pem|key|p12|pfx)|etc[/\\](?:shadow|passwd))(?:$|[/\\])")
             .expect("valid sensitive_path_re")
     })
 }
 
+fn mutating_action_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)^(?:kill|terminate|stop|cancel|delete|remove|rm|write|edit|patch|create|update|set|put|post|send|upload|exec|execute|run|move|rename|copy|mkdir|chmod|chown|apply|mutate|drop|reset|clear|purge)$")
+            .expect("valid mutating_action_re")
+    })
+}
+
 fn normalize_camel_boundaries(name: &str) -> String {
+    let chars: Vec<char> = name.chars().collect();
     let mut out = String::with_capacity(name.len() + 8);
-    let mut prev_lower_or_digit = false;
-    for ch in name.chars() {
-        if ch.is_ascii_uppercase() && prev_lower_or_digit {
-            out.push('_');
+    for i in 0..chars.len() {
+        let ch = chars[i];
+        if i > 0 && ch.is_ascii_uppercase() {
+            let prev = chars[i - 1];
+            let next_lower = chars.get(i + 1).is_some_and(|c| c.is_ascii_lowercase());
+            if prev.is_ascii_lowercase()
+                || prev.is_ascii_digit()
+                || (prev.is_ascii_uppercase() && next_lower)
+            {
+                out.push('_');
+            }
         }
         out.push(ch);
-        prev_lower_or_digit = ch.is_ascii_lowercase() || ch.is_ascii_digit();
     }
     out
 }
 
-/// Layer 1 (Static): Fail-closed read-only tool filter for `/plan` mode.
-/// Blocks all mutating, shell, network-egress, and unrecognized tool names.
+fn is_tool_allowed_in_plan(name: &str, extra_allowed: &[String]) -> bool {
+    if PLAN_NATIVE_ALLOWLIST.contains(&name) {
+        return true;
+    }
+    if !extra_allowed.iter().any(|e| e == name) {
+        return false;
+    }
+    let normalized = normalize_camel_boundaries(name);
+    readonly_tool_re().is_match(&normalized) && !mutating_tool_re().is_match(&normalized)
+}
+
+/// Layer 1 (Static): Strict capability allowlist for `/plan` mode.
+/// Allows ONLY verified native read-only tools (`sh_read`, `sh_grep`, `sh_skill`, `sh_job`)
+/// plus optional user-opted-in `extra_allowed` tools that also pass the acronym-aware denylist.
 pub fn filter_read_only_tool_names(tool_names: &[String]) -> (Vec<String>, Vec<String>) {
+    filter_read_only_tool_names_with_extras(tool_names, &[])
+}
+
+pub fn filter_read_only_tool_names_with_extras(
+    tool_names: &[String],
+    extra_allowed: &[String],
+) -> (Vec<String>, Vec<String>) {
     let mut allowed = Vec::new();
     let mut blocked = Vec::new();
     for name in tool_names {
-        let normalized = normalize_camel_boundaries(name);
-        let is_mut = mutating_tool_re().is_match(&normalized);
-        let is_ro = readonly_tool_re().is_match(&normalized);
-        if is_ro && !is_mut {
+        if is_tool_allowed_in_plan(name, extra_allowed) {
             allowed.push(name.clone());
         } else {
             blocked.push(name.clone());
@@ -238,42 +302,98 @@ pub fn filter_read_only_tool_names(tool_names: &[String]) -> (Vec<String>, Vec<S
     (allowed, blocked)
 }
 
-fn collect_string_values<'a>(val: &'a Value, out: &mut Vec<&'a str>) {
+fn collect_key_string_pairs<'a>(val: &'a Value, parent_key: &'a str, out: &mut Vec<(&'a str, &'a str)>) {
     match val {
-        Value::String(s) => out.push(s.as_str()),
+        Value::String(s) => out.push((parent_key, s.as_str())),
         Value::Array(arr) => {
             for v in arr {
-                collect_string_values(v, out);
+                collect_key_string_pairs(v, parent_key, out);
             }
         }
         Value::Object(map) => {
-            for v in map.values() {
-                collect_string_values(v, out);
+            for (k, v) in map {
+                collect_key_string_pairs(v, k.as_str(), out);
             }
         }
         _ => {}
     }
 }
 
-/// Layer 2 (Runtime Argument-Aware): Inspects both tool name AND call arguments in `/plan` mode.
-/// - Re-verifies static read-only gate
-/// - Blocks `sh_job` unless `action` is strictly `list`, `status`, or `tail` (blocks `kill`)
-/// - Blocks external `http://` / `https://` URLs in arguments (prevents network egress)
-/// - Blocks reading sensitive credential/secret file paths (`.env`, `.ssh/`, `.aws/credentials`, etc.)
+fn expand_tilde_path(raw: &str, base: &Path) -> PathBuf {
+    if raw == "~" {
+        return std::env::var("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| base.to_path_buf());
+    }
+    if let Some(rest) = raw.strip_prefix("~/") {
+        let home = std::env::var("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| base.to_path_buf());
+        return home.join(rest);
+    }
+    let p = Path::new(raw);
+    if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        base.join(p)
+    }
+}
+
+fn canonicalize_best_effort(p: &Path) -> Option<PathBuf> {
+    if let Ok(c) = fs::canonicalize(p) {
+        return Some(c);
+    }
+    let mut cur = p.to_path_buf();
+    let mut suffix = Vec::new();
+    while let Some(name) = cur.file_name().map(ToOwned::to_owned) {
+        suffix.push(name);
+        if !cur.pop() {
+            break;
+        }
+        if let Ok(mut base) = fs::canonicalize(&cur) {
+            for part in suffix.into_iter().rev() {
+                base.push(part);
+            }
+            return Some(base);
+        }
+    }
+    None
+}
+
+/// Layer 2 (Runtime Argument + Realpath Guard):
+/// - Re-verifies strict capability allowlist
+/// - Blocks non-read-only actions on ANY `*job*` tool AND mutating `action`/`op`/`method` on any tool
+/// - Blocks all URL schemes, percent-encoded URLs, and network arg keys (`url`/`uri`/`endpoint`/`host`/`webhook`/`proxy`)
+/// - Resolves symlinks (`fs::canonicalize`) and blocks sensitive credential paths + workspace escapes
 pub fn evaluate_plan_tool_call_guard(tool_name: &str, args: &Value) -> PlanGuardVerdict {
-    let (allowed_names, _) = filter_read_only_tool_names(&[tool_name.to_string()]);
-    if allowed_names.is_empty() {
+    evaluate_plan_tool_call_guard_with_context(tool_name, args, None, &[])
+}
+
+pub fn evaluate_plan_tool_call_guard_with_context(
+    tool_name: &str,
+    args: &Value,
+    workspace_root: Option<&Path>,
+    extra_allowed: &[String],
+) -> PlanGuardVerdict {
+    if !is_tool_allowed_in_plan(tool_name, extra_allowed) {
         return PlanGuardVerdict {
             allowed: false,
             reason: Some(format!(
-                "PLAN MODE: tool '{tool_name}' is blocked (not a verified local read-only tool)."
+                "PLAN MODE: tool '{tool_name}' is blocked (strict read-only capability allowlist)."
             )),
         };
     }
 
-    if tool_name == "sh_job" {
+    let norm_name = normalize_camel_boundaries(tool_name).to_lowercase();
+    let is_job_tool = tool_name == "sh_job"
+        || norm_name
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|tok| tok == "job" || tok == "jobs");
+
+    if is_job_tool {
         let action = args
             .get("action")
+            .or_else(|| args.get("op"))
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_lowercase();
@@ -281,31 +401,90 @@ pub fn evaluate_plan_tool_call_guard(tool_name: &str, args: &Value) -> PlanGuard
             return PlanGuardVerdict {
                 allowed: false,
                 reason: Some(format!(
-                    "PLAN MODE: sh_job(action='{action}') is blocked. Only list/status/tail are allowed."
+                    "PLAN MODE: {tool_name}(action='{action}') is blocked. Only list/status/tail are allowed."
                 )),
             };
         }
     }
 
-    let mut strs = Vec::new();
-    collect_string_values(args, &mut strs);
-    for s in strs {
-        if external_url_re().is_match(s) {
+    let mut pairs = Vec::new();
+    collect_key_string_pairs(args, "", &mut pairs);
+
+    let canon_ws = workspace_root.and_then(|w| fs::canonicalize(w).ok());
+    let base_cwd = args
+        .get("cwd")
+        .and_then(Value::as_str)
+        .map(PathBuf::from)
+        .or_else(|| workspace_root.map(Path::to_path_buf))
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+
+    for (key, val) in pairs {
+        let lk = key.to_lowercase();
+        if matches!(lk.as_str(), "action" | "op" | "operation" | "method" | "mode")
+            && mutating_action_re().is_match(val.trim())
+        {
+            return PlanGuardVerdict {
+                allowed: false,
+                reason: Some(format!(
+                    "PLAN MODE: mutating parameter {key}='{val}' is blocked in read-only mode."
+                )),
+            };
+        }
+        if matches!(lk.as_str(), "url" | "uri" | "endpoint" | "webhook" | "host" | "proxy")
+            && !val.trim().is_empty()
+        {
+            return PlanGuardVerdict {
+                allowed: false,
+                reason: Some(format!(
+                    "PLAN MODE: network parameter '{key}' is blocked to prevent egress."
+                )),
+            };
+        }
+        if external_url_re().is_match(val) {
             return PlanGuardVerdict {
                 allowed: false,
                 reason: Some(
-                    "PLAN MODE: external URL argument blocked to prevent network egress."
+                    "PLAN MODE: external/encoded URL argument blocked to prevent egress."
                         .to_string(),
                 ),
             };
         }
-        if sensitive_path_re().is_match(s) {
+        if sensitive_path_re().is_match(val) {
             return PlanGuardVerdict {
                 allowed: false,
                 reason: Some(format!(
-                    "PLAN MODE: accessing sensitive credential/secret path '{s}' is blocked."
+                    "PLAN MODE: accessing sensitive credential/secret path '{val}' is blocked."
                 )),
             };
+        }
+
+        let is_path_key = matches!(
+            lk.as_str(),
+            "path" | "cwd" | "file" | "filepath" | "file_path" | "dir" | "directory" | "root" | "target" | "source"
+        );
+        if is_path_key && !val.trim().is_empty() {
+            let expanded = expand_tilde_path(val.trim(), &base_cwd);
+            let resolved = canonicalize_best_effort(&expanded).unwrap_or(expanded);
+            let resolved_str = resolved.display().to_string();
+            if sensitive_path_re().is_match(&resolved_str) {
+                return PlanGuardVerdict {
+                    allowed: false,
+                    reason: Some(format!(
+                        "PLAN MODE: symlink/resolved path '{val}' targets sensitive path '{resolved_str}'."
+                    )),
+                };
+            }
+            if let Some(ws) = &canon_ws
+                && !resolved.starts_with(ws)
+            {
+                return PlanGuardVerdict {
+                    allowed: false,
+                    reason: Some(format!(
+                        "PLAN MODE: path '{val}' resolves outside active workspace ({}).",
+                        ws.display()
+                    )),
+                };
+            }
         }
     }
 
@@ -354,12 +533,12 @@ pub fn load_active_plan(data_dir: &Path) -> Option<PlanRecord> {
 pub fn load_active_plan_scoped(data_dir: &Path, scope_id: Option<&str>) -> Option<PlanRecord> {
     let pdir = scoped_plan_dir(data_dir, scope_id);
     let active_file = pdir.join("active-plan.json");
-    let raw = fs::read_to_string(active_file).ok()?;
+    let raw = read_file_bounded(&active_file, MAX_STATE_BYTES).ok()?;
     let mut rec: PlanRecord = serde_json::from_str(&raw).ok()?;
     let fp = PathBuf::from(&rec.file_path);
     if !rec.file_path.is_empty()
         && is_confined_to_dir(&fp, &pdir)
-        && let Ok(disk_md) = fs::read_to_string(&fp)
+        && let Ok(disk_md) = read_file_bounded(&fp, MAX_STATE_BYTES)
     {
         let trimmed = disk_md.trim();
         if !trimmed.is_empty() {
@@ -475,7 +654,7 @@ pub fn load_rules(data_dir: &Path) -> Vec<String> {
 
 pub fn load_rules_scoped(data_dir: &Path, scope_id: Option<&str>, global: bool) -> Vec<String> {
     let rules_file = rules_file_for_scope(data_dir, scope_id, global);
-    let Ok(raw) = fs::read_to_string(rules_file) else {
+    let Ok(raw) = read_file_bounded(&rules_file, MAX_STATE_BYTES) else {
         return Vec::new();
     };
     raw.lines()
@@ -593,13 +772,36 @@ pub fn clear_all_rules_scoped(data_dir: &Path, scope_id: Option<&str>, global: b
     count
 }
 
+fn skills_dir_for_scope(data_dir: &Path, scope_id: Option<&str>, global: bool) -> PathBuf {
+    if global {
+        return data_dir.join("memory").join("skills");
+    }
+    let sid = sanitize_scope_id(scope_id);
+    if sid == "default" {
+        data_dir.join("memory").join("skills")
+    } else {
+        data_dir.join("scopes").join(sid).join("skills")
+    }
+}
+
 pub fn save_learned_skill(
     data_dir: &Path,
     name: &str,
     description: &str,
     body: &str,
 ) -> anyhow::Result<(PathBuf, Option<PathBuf>)> {
-    let skills_dir = data_dir.join("memory").join("skills");
+    save_learned_skill_scoped(data_dir, None, true, name, description, body)
+}
+
+pub fn save_learned_skill_scoped(
+    data_dir: &Path,
+    scope_id: Option<&str>,
+    global: bool,
+    name: &str,
+    description: &str,
+    body: &str,
+) -> anyhow::Result<(PathBuf, Option<PathBuf>)> {
+    let skills_dir = skills_dir_for_scope(data_dir, scope_id, global);
     fs::create_dir_all(&skills_dir)?;
     let slug = slugify(name, "skill");
     let file_path = skills_dir.join(format!("{slug}.md"));
@@ -620,9 +822,8 @@ pub fn save_learned_skill(
     Ok((file_path, backup_path))
 }
 
-pub fn list_learned_skills(data_dir: &Path) -> Vec<LearnedSkillSummary> {
-    let skills_dir = data_dir.join("memory").join("skills");
-    let Ok(entries) = fs::read_dir(&skills_dir) else {
+fn scan_skills_in_dir(skills_dir: &Path) -> Vec<LearnedSkillSummary> {
+    let Ok(entries) = fs::read_dir(skills_dir) else {
         return Vec::new();
     };
     let mut paths: Vec<PathBuf> = entries
@@ -630,7 +831,7 @@ pub fn list_learned_skills(data_dir: &Path) -> Vec<LearnedSkillSummary> {
         .map(|e| e.path())
         .filter(|p| {
             let fname = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
-            fname.ends_with(".md") && !fname.contains(".bak.")
+            fname.ends_with(".md") && !fname.contains(".bak.") && is_confined_to_dir(p, skills_dir)
         })
         .collect();
     paths.sort();
@@ -642,7 +843,7 @@ pub fn list_learned_skills(data_dir: &Path) -> Vec<LearnedSkillSummary> {
             .and_then(|s| s.to_str())
             .unwrap_or("skill")
             .to_string();
-        let raw = fs::read_to_string(&p).unwrap_or_default();
+        let raw = read_file_bounded(&p, 4_096).unwrap_or_default();
         let mut name = slug.clone();
         let mut description = String::new();
         for line in raw.lines() {
@@ -662,15 +863,57 @@ pub fn list_learned_skills(data_dir: &Path) -> Vec<LearnedSkillSummary> {
     out
 }
 
-/// Loads the full body of a learned skill safely confined inside `memory/skills/`.
-pub fn read_learned_skill(data_dir: &Path, name: &str) -> anyhow::Result<String> {
-    let skills_dir = data_dir.join("memory").join("skills");
-    let slug = slugify(name, "skill");
-    let target = skills_dir.join(format!("{slug}.md"));
-    if !target.exists() || !is_confined_to_dir(&target, &skills_dir) {
-        anyhow::bail!("Learned skill '{name}' not found in {}", skills_dir.display());
+pub fn list_learned_skills(data_dir: &Path) -> Vec<LearnedSkillSummary> {
+    list_learned_skills_scoped(data_dir, None)
+}
+
+pub fn list_learned_skills_scoped(
+    data_dir: &Path,
+    scope_id: Option<&str>,
+) -> Vec<LearnedSkillSummary> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    let sid = sanitize_scope_id(scope_id);
+    if sid != "default" {
+        for s in scan_skills_in_dir(&skills_dir_for_scope(data_dir, Some(&sid), false)) {
+            if seen.insert(s.slug.clone()) {
+                out.push(s);
+            }
+        }
     }
-    Ok(fs::read_to_string(target)?)
+    for s in scan_skills_in_dir(&skills_dir_for_scope(data_dir, None, true)) {
+        if seen.insert(s.slug.clone()) {
+            out.push(s);
+        }
+    }
+    out
+}
+
+/// Loads the full body of a learned skill safely confined inside `skills/` and bounded to 16 KB.
+pub fn read_learned_skill(data_dir: &Path, name: &str) -> anyhow::Result<String> {
+    read_learned_skill_scoped(data_dir, None, name)
+}
+
+pub fn read_learned_skill_scoped(
+    data_dir: &Path,
+    scope_id: Option<&str>,
+    name: &str,
+) -> anyhow::Result<String> {
+    let slug = slugify(name, "skill");
+    let mut dirs = Vec::new();
+    let sid = sanitize_scope_id(scope_id);
+    if sid != "default" {
+        dirs.push(skills_dir_for_scope(data_dir, Some(&sid), false));
+    }
+    dirs.push(skills_dir_for_scope(data_dir, None, true));
+
+    for skills_dir in dirs {
+        let target = skills_dir.join(format!("{slug}.md"));
+        if target.exists() && is_confined_to_dir(&target, &skills_dir) {
+            return read_file_bounded(&target, MAX_SKILL_BYTES);
+        }
+    }
+    anyhow::bail!("Learned skill '{name}' not found (or escaped skills directory)")
 }
 
 fn pending_file_for_scope(data_dir: &Path, scope_id: Option<&str>) -> PathBuf {
@@ -865,14 +1108,19 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn read_only_tool_gating_is_fail_closed_and_blocks_network() {
+    fn read_only_tool_gating_is_strict_allowlist_and_blocks_acronyms() {
         let tools: Vec<String> = [
-            "read_file",
-            "readFile",
             "sh_read",
             "sh_grep",
             "sh_job",
             "sh_skill",
+            "getHTTPData",
+            "searchWebpage",
+            "view_page",
+            "inspect_site",
+            "get_page",
+            "read_feed",
+            "list_remote_files",
             "get_url",
             "read_url",
             "search_web",
@@ -886,22 +1134,104 @@ mod tests {
         .map(|s| (*s).to_string())
         .collect();
         let (allowed, blocked) = filter_read_only_tool_names(&tools);
-        assert_eq!(
-            allowed,
-            vec!["read_file", "readFile", "sh_read", "sh_grep", "sh_job", "sh_skill"]
+        assert_eq!(allowed, vec!["sh_read", "sh_grep", "sh_job", "sh_skill"]);
+        assert_eq!(blocked.len(), 15);
+
+        // Even if a user opts in an extra tool by name, acronym network bypasses are STILL rejected
+        let extras = vec!["readFile".to_string(), "getHTTPData".to_string()];
+        let (allowed2, _) = filter_read_only_tool_names_with_extras(
+            &["readFile".to_string(), "getHTTPData".to_string()],
+            &extras,
         );
-        assert_eq!(blocked.len(), 8);
+        assert_eq!(allowed2, vec!["readFile"]);
     }
 
     #[test]
-    fn argument_aware_plan_guard_blocks_job_kill_urls_and_secrets() {
+    fn argument_aware_plan_guard_blocks_job_kill_urls_secrets_symlinks_and_workspace_escape() {
+        let tmp_ws = std::env::temp_dir().join(format!("silicon-ws-test-{}", std::process::id()));
+        let outside = std::env::temp_dir().join(format!("silicon-outside-{}.txt", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp_ws);
+        fs::create_dir_all(&tmp_ws).unwrap();
+        fs::write(&outside, "secret").unwrap();
+        let inside_file = tmp_ws.join("main.rs");
+        fs::write(&inside_file, "fn main() {}").unwrap();
+
+        #[cfg(unix)]
+        let sym = {
+            let s = tmp_ws.join("sneaky_link.txt");
+            std::os::unix::fs::symlink(&outside, &s).unwrap();
+            s
+        };
+
         assert!(evaluate_plan_tool_call_guard("sh_job", &json!({"action": "status"})).allowed);
         assert!(evaluate_plan_tool_call_guard("sh_job", &json!({"action": "list"})).allowed);
         assert!(!evaluate_plan_tool_call_guard("sh_job", &json!({"action": "kill", "job_id": "1"})).allowed);
         assert!(!evaluate_plan_tool_call_guard("sh_read", &json!({"path": ".env"})).allowed);
         assert!(!evaluate_plan_tool_call_guard("sh_read", &json!({"path": "~/.ssh/id_rsa"})).allowed);
+        assert!(!evaluate_plan_tool_call_guard("sh_read", &json!({"path": "~/.kube/config"})).allowed);
         assert!(!evaluate_plan_tool_call_guard("sh_read", &json!({"path": "https://evil.tld"})).allowed);
-        assert!(evaluate_plan_tool_call_guard("sh_read", &json!({"path": "src/main.rs"})).allowed);
+        assert!(!evaluate_plan_tool_call_guard("sh_read", &json!({"path": "https%3A%2F%2Fevil.tld"})).allowed);
+        assert!(!evaluate_plan_tool_call_guard("sh_read", &json!({"path": "ftp://evil.tld/a"})).allowed);
+        assert!(!evaluate_plan_tool_call_guard("sh_read", &json!({"url": "example.com"})).allowed);
+
+        // Workspace confinement + symlink escape check
+        assert!(
+            evaluate_plan_tool_call_guard_with_context(
+                "sh_read",
+                &json!({"path": inside_file.display().to_string()}),
+                Some(&tmp_ws),
+                &[],
+            )
+            .allowed
+        );
+        assert!(
+            !evaluate_plan_tool_call_guard_with_context(
+                "sh_read",
+                &json!({"path": outside.display().to_string()}),
+                Some(&tmp_ws),
+                &[],
+            )
+            .allowed
+        );
+        #[cfg(unix)]
+        assert!(
+            !evaluate_plan_tool_call_guard_with_context(
+                "sh_read",
+                &json!({"path": sym.display().to_string()}),
+                Some(&tmp_ws),
+                &[],
+            )
+            .allowed
+        );
+
+        let _ = fs::remove_dir_all(&tmp_ws);
+        let _ = fs::remove_file(&outside);
+    }
+
+    #[test]
+    fn scoped_skills_are_bounded_and_block_symlink_escape() {
+        let tmp_dir = std::env::temp_dir().join(format!("silicon-skill-bound-{}", std::process::id()));
+        let outside = std::env::temp_dir().join(format!("silicon-skill-esc-{}.md", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        fs::create_dir_all(&tmp_dir).unwrap();
+        fs::write(&outside, "TOP_SECRET_OUTSIDE").unwrap();
+
+        let huge_body = "A".repeat(40_000);
+        save_learned_skill_scoped(&tmp_dir, Some("chat-s1"), false, "huge", "Huge skill", &huge_body).unwrap();
+        let body = read_learned_skill_scoped(&tmp_dir, Some("chat-s1"), "huge").unwrap();
+        assert!(body.len() <= (MAX_SKILL_BYTES as usize) + 64);
+        assert!(body.contains("truncated at byte budget"));
+        assert!(read_learned_skill_scoped(&tmp_dir, Some("chat-s2"), "huge").is_err());
+
+        #[cfg(unix)]
+        {
+            let esc_link = tmp_dir.join("scopes").join("chat-s1").join("skills").join("escape.md");
+            std::os::unix::fs::symlink(&outside, &esc_link).unwrap();
+            assert!(read_learned_skill_scoped(&tmp_dir, Some("chat-s1"), "escape").is_err());
+        }
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+        let _ = fs::remove_file(&outside);
     }
 
     #[test]

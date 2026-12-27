@@ -7,9 +7,10 @@ use silicon_core::harness_state::{
     HARNESS_PROTOCOL_VERSION, HARNESS_VERSION, PendingLearnProposal, PlanStatus, add_rule_scoped,
     approve_active_plan_scoped, clear_active_plan_scoped, clear_all_rules_scoped,
     clear_pending_proposal, compose_frozen_prefix_messages_scoped, default_data_dir,
-    evaluate_plan_tool_call_guard, filter_read_only_tool_names, format_tool_result_for_ui,
-    list_learned_skills, load_active_plan_scoped, load_pending_proposal, load_rules_scoped,
-    read_learned_skill, remove_rule_by_index_scoped, save_active_plan_scoped, save_learned_skill,
+    evaluate_plan_tool_call_guard_with_context, filter_read_only_tool_names_with_extras,
+    format_tool_result_for_ui, list_learned_skills_scoped, load_active_plan_scoped,
+    load_pending_proposal, load_rules_scoped, read_learned_skill_scoped,
+    remove_rule_by_index_scoped, save_active_plan_scoped, save_learned_skill_scoped,
     save_pending_proposal,
 };
 use silicon_core::jobs::{
@@ -133,10 +134,7 @@ pub async fn run_compact_stdin_bridge() -> Result<()> {
         return Ok(());
     }
 
-    let data_dir = std::env::var("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from("."))
-        .join(".harness-compact");
+    let data_dir = default_data_dir();
     let _ = std::fs::create_dir_all(&data_dir);
     let lineage = LineageStore::open_file(&data_dir.join("lineage.sqlite")).ok();
 
@@ -147,8 +145,9 @@ pub async fn run_compact_stdin_bridge() -> Result<()> {
             let _ = store.archive_messages(None, &normalized);
             let _ = store.record_epoch(1, summary_text);
         }
-        let (sys, _middle, tail) =
+        let (sys, middle, tail) =
             silicon_core::memory::partition_history(&normalized, cfg.keep_recent_tokens);
+        let summarized_count = middle.len();
         let mut out = Vec::new();
         if let Some(s) = sys {
             out.push(s);
@@ -166,6 +165,7 @@ pub async fn run_compact_stdin_bridge() -> Result<()> {
                 ),
             };
         let tokens_after = sealed.estimated_tokens();
+        let dropped_messages = normalized.len().saturating_sub(sealed.messages().len());
         let rep = CompactionReport {
             strategy: StrategyKind::LineageFts,
             tokens_before,
@@ -173,6 +173,9 @@ pub async fn run_compact_stdin_bridge() -> Result<()> {
             latency_ms: t0.elapsed().as_secs_f64() * 1000.0,
             llm_calls: 1,
             used_emergency_rescue,
+            pruned_messages: 0,
+            summarized_messages: summarized_count,
+            dropped_messages,
             summary_preview: summary_text.chars().take(400).collect(),
         };
         (sealed.into_messages(), rep)
@@ -182,6 +185,11 @@ pub async fn run_compact_stdin_bridge() -> Result<()> {
             let _ = store.archive_messages(None, &normalized);
         }
         let pruned = aggressive_prune_for_manual_compact(&normalized, cfg.keep_recent_tokens);
+        let pruned_count = normalized
+            .iter()
+            .zip(pruned.iter())
+            .filter(|(a, b)| a.content.len() > b.content.len())
+            .count();
         let (sealed, used_emergency_rescue) =
             match silicon_core::contracts::BoundedPrompt::try_seal(pruned.clone(), budget) {
                 Ok(b) => (b, false),
@@ -191,6 +199,7 @@ pub async fn run_compact_stdin_bridge() -> Result<()> {
                 ),
             };
         let tokens_after = sealed.estimated_tokens();
+        let dropped_messages = normalized.len().saturating_sub(sealed.messages().len());
         let rep = CompactionReport {
             strategy: StrategyKind::HybridThreeTier,
             tokens_before,
@@ -198,6 +207,9 @@ pub async fn run_compact_stdin_bridge() -> Result<()> {
             latency_ms: t0.elapsed().as_secs_f64() * 1000.0,
             llm_calls: 0,
             used_emergency_rescue,
+            pruned_messages: pruned_count,
+            summarized_messages: 0,
+            dropped_messages,
             summary_preview: "[Manual HybridThreeTier prune — 0 LLM calls]".to_string(),
         };
         (sealed.into_messages(), rep)
@@ -254,6 +266,9 @@ pub async fn run_compact_stdin_bridge() -> Result<()> {
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum HarnessRpcRequest {
     Ping,
+    Cancel {
+        target_id: String,
+    },
     PlanLoad {
         #[serde(default)]
         scope_id: Option<String>,
@@ -275,11 +290,17 @@ pub enum HarnessRpcRequest {
     },
     GateTools {
         tool_names: Vec<String>,
+        #[serde(default)]
+        extra_allowed: Vec<String>,
     },
     GuardToolCall {
         tool_name: String,
         #[serde(default)]
         args: serde_json::Value,
+        #[serde(default)]
+        workspace_root: Option<String>,
+        #[serde(default)]
+        extra_allowed: Vec<String>,
     },
     LearnList {
         #[serde(default)]
@@ -318,6 +339,8 @@ pub enum HarnessRpcRequest {
     },
     SkillRead {
         name: String,
+        #[serde(default)]
+        scope_id: Option<String>,
     },
     FormatToolResult {
         raw: String,
@@ -395,6 +418,10 @@ fn execute_sync_rpc(data_dir: &Path, req: HarnessRpcRequest) -> Result<serde_jso
             "protocol": HARNESS_PROTOCOL_VERSION,
             "dataDir": data_dir.display().to_string(),
         }),
+        HarnessRpcRequest::Cancel { target_id } => serde_json::json!({
+            "cancelled": false,
+            "targetId": target_id,
+        }),
         HarnessRpcRequest::PlanLoad { scope_id } => serde_json::json!({
             "plan": load_active_plan_scoped(data_dir, scope_id.as_deref()),
         }),
@@ -413,12 +440,27 @@ fn execute_sync_rpc(data_dir: &Path, req: HarnessRpcRequest) -> Result<serde_jso
         HarnessRpcRequest::PlanClear { scope_id } => serde_json::json!({
             "cleared": clear_active_plan_scoped(data_dir, scope_id.as_deref()),
         }),
-        HarnessRpcRequest::GateTools { tool_names } => {
-            let (allowed, blocked) = filter_read_only_tool_names(&tool_names);
+        HarnessRpcRequest::GateTools {
+            tool_names,
+            extra_allowed,
+        } => {
+            let (allowed, blocked) =
+                filter_read_only_tool_names_with_extras(&tool_names, &extra_allowed);
             serde_json::json!({ "allowed": allowed, "blocked": blocked })
         }
-        HarnessRpcRequest::GuardToolCall { tool_name, args } => {
-            serde_json::to_value(evaluate_plan_tool_call_guard(&tool_name, &args))?
+        HarnessRpcRequest::GuardToolCall {
+            tool_name,
+            args,
+            workspace_root,
+            extra_allowed,
+        } => {
+            let ws_path = workspace_root.as_deref().map(Path::new);
+            serde_json::to_value(evaluate_plan_tool_call_guard_with_context(
+                &tool_name,
+                &args,
+                ws_path,
+                &extra_allowed,
+            ))?
         }
         HarnessRpcRequest::LearnList { scope_id } => {
             let global_rules = load_rules_scoped(data_dir, None, true);
@@ -427,7 +469,7 @@ fn execute_sync_rpc(data_dir: &Path, req: HarnessRpcRequest) -> Result<serde_jso
             } else {
                 Vec::new()
             };
-            let skills = list_learned_skills(data_dir);
+            let skills = list_learned_skills_scoped(data_dir, scope_id.as_deref());
             let pending = load_pending_proposal(data_dir, scope_id.as_deref());
             serde_json::json!({
                 "globalRules": global_rules,
@@ -489,7 +531,14 @@ fn execute_sync_rpc(data_dir: &Path, req: HarnessRpcRequest) -> Result<serde_jso
             }
             let mut saved_skills = Vec::new();
             for s in &pending.skills {
-                let (p, bak) = save_learned_skill(data_dir, &s.name, &s.description, &s.body)?;
+                let (p, bak) = save_learned_skill_scoped(
+                    data_dir,
+                    scope_id.as_deref(),
+                    global,
+                    &s.name,
+                    &s.description,
+                    &s.body,
+                )?;
                 saved_skills.push(serde_json::json!({
                     "path": p.display().to_string(),
                     "backupPath": bak.map(|b| b.display().to_string()),
@@ -504,8 +553,8 @@ fn execute_sync_rpc(data_dir: &Path, req: HarnessRpcRequest) -> Result<serde_jso
                 "rulesFile": target_file.display().to_string(),
             })
         }
-        HarnessRpcRequest::SkillRead { name } => {
-            let body = read_learned_skill(data_dir, &name)?;
+        HarnessRpcRequest::SkillRead { name, scope_id } => {
+            let body = read_learned_skill_scoped(data_dir, scope_id.as_deref(), &name)?;
             serde_json::json!({ "name": name, "body": body })
         }
         HarnessRpcRequest::FormatToolResult { raw } => serde_json::json!({
@@ -684,6 +733,8 @@ pub async fn run_harness_daemon() -> Result<()> {
     let stdin = BufReader::new(tokio::io::stdin());
     let mut lines = stdin.lines();
     let data_dir = default_data_dir();
+    let active_tasks: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, tokio::task::AbortHandle>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
 
     while let Ok(Some(line)) = lines.next_line().await {
         let trimmed = line.trim();
@@ -705,9 +756,35 @@ pub async fn run_harness_daemon() -> Result<()> {
             }
         };
 
+        if let HarnessRpcRequest::Cancel { target_id } = env.req {
+            let cancelled = active_tasks
+                .lock()
+                .ok()
+                .and_then(|mut map| map.remove(&target_id))
+                .map(|handle| {
+                    handle.abort();
+                    true
+                })
+                .unwrap_or(false);
+            let _ = tx
+                .send(DaemonResponse {
+                    id: env.id,
+                    ok: true,
+                    result: Some(serde_json::json!({
+                        "cancelled": cancelled,
+                        "targetId": target_id,
+                    })),
+                    error: None,
+                })
+                .await;
+            continue;
+        }
+
         let tx_clone = tx.clone();
         let dd = data_dir.clone();
-        tokio::spawn(async move {
+        let tasks_ref = std::sync::Arc::clone(&active_tasks);
+        let task_id = env.id.clone();
+        let join_handle = tokio::spawn(async move {
             let id = env.id;
             let outcome: Result<serde_json::Value> = match env.req {
                 HarnessRpcRequest::ToolExec {
@@ -743,6 +820,10 @@ pub async fn run_harness_daemon() -> Result<()> {
                 }
             };
 
+            if let Ok(mut map) = tasks_ref.lock() {
+                map.remove(&id);
+            }
+
             let resp = match outcome {
                 Ok(result) => DaemonResponse {
                     id,
@@ -759,6 +840,10 @@ pub async fn run_harness_daemon() -> Result<()> {
             };
             let _ = tx_clone.send(resp).await;
         });
+
+        if let Ok(mut map) = active_tasks.lock() {
+            map.insert(task_id, join_handle.abort_handle());
+        }
     }
 
     drop(tx);
