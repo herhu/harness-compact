@@ -201,12 +201,10 @@ fn ingest_single_db(
 
 fn global_counts(data_dir: &Path) -> (u64, u64) {
     let db_path = data_dir.join("memory.sqlite");
-    let Ok(conn) = Connection::open_with_flags(
-        &db_path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    ) else {
+    let Ok(conn) = Connection::open(&db_path) else {
         return (0, 0);
     };
+    let _ = conn.busy_timeout(Duration::from_millis(1_000));
     let active_mem: i64 = conn
         .query_row(
             "SELECT COUNT(*) FROM memories WHERE tombstoned = 0",
