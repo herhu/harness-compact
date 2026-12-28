@@ -1,4 +1,5 @@
 mod acp;
+mod bionic_sync;
 mod bridge;
 mod mcp_server;
 mod serve;
@@ -94,6 +95,10 @@ struct Cli {
     /// With --mcp: expose only the 3 shared Hippocampal memory tools (recommended for Bionic to avoid duplicating built-in file/shell tools)
     #[arg(long, default_value_t = false)]
     memory_only: bool,
+
+    /// Read-only ingest completed Bionic chat turns into shared SQLite episodic buffer and exit
+    #[arg(long, default_value_t = false)]
+    sync_bionic_sleep: bool,
 
     /// Compaction knob 1: auto-compact enabled
     #[arg(long, default_value_t = true)]
@@ -270,6 +275,12 @@ async fn main() -> Result<()> {
     }
     if cli.mcp {
         return mcp_server::run_mcp_stdio_server(cli.memory_only).await;
+    }
+    if cli.sync_bionic_sleep {
+        let data_dir = silicon_core::harness_state::default_data_dir();
+        let summary = bionic_sync::run_sync_bionic_sleep(&data_dir, None)?;
+        println!("{}", serde_json::to_string(&summary)?);
+        return Ok(());
     }
 
     let cwd = std::env::current_dir()?;

@@ -26,7 +26,8 @@ A **pure-Rust, KV-cache-native, Rattle-contract-inspired** local AI agent harnes
 - `crates/tui` — Multi-mode `silicon-harness` binary (`v4.2.0`):
   - **60 FPS `ratatui` TUI** with live word-by-word streaming, `/` autocomplete palette, interactive `[y/a/n]` approval modal, and real-time Silicon KV/RAM/Swap HUD.
   - **`--daemon`** — persistent Tokio `kqueue` NDJSON daemon (`op: "compact"`, parallel tool execution, Hippocampal SQLite FTS5 Sleep Memory) powering the **`hernanhumana/silicon-harness`** LM Studio Desktop plugin.
-  - **`--mcp [--memory-only]`** — zero-overhead standard MCP stdio JSON-RPC 2.0 server. Use **`--mcp --memory-only`** with **LM Studio Bionic** (3 zero-overlap shared SQLite FTS5 memory tools: `sh_memory_recall`, `sh_memory_record`, `sh_memory_list` — won't duplicate Bionic's built-in shell/file tools!), or plain `--mcp` for bare MCP clients (all 8 tools, 16 KB output cap). Emits telemetry strictly to `~/.silicon-harness/live-hud-bionic.json`.
+  - **`--mcp [--memory-only]`** — zero-overhead standard MCP stdio JSON-RPC 2.0 server. Use **`--mcp --memory-only`** with **LM Studio Bionic** (5 zero-overlap companion tools: `sh_memory_recall`, `sh_memory_record`, `sh_memory_list`, `sh_memory_sleep`, `sh_plan_save` — won't duplicate Bionic's built-in shell/file tools!), or plain `--mcp` for bare MCP clients (all 10 tools, 16 KB output cap). Emits telemetry strictly to `~/.silicon-harness/live-hud-bionic.json`.
+  - **`--sync-bionic-sleep`** — pure-Rust read-only ingester that copies completed Bionic `ng-sessions.sqlite` turns (cursor-tracked) into the shared SQLite episodic buffer (`0` GPU VRAM) so `@sleep` consolidates them cleanly.
   - **`--import-lms <chat.conversation.json>`** — rescues 100%-stuck LM Studio chats directly.
   - **`--acp`** — Agent Client Protocol stdio JSON-RPC server (Zed / JetBrains / meta-harnesses).
   - **`--serve 127.0.0.1:8787`** — OpenAI-compatible HTTP gateway (`/v1/chat/completions`, `/v1/compact`).

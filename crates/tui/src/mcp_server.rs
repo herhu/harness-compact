@@ -29,12 +29,14 @@ pub(crate) fn cap_tool_output(text: &str, max_chars: usize) -> String {
     )
 }
 
-fn update_live_hud(
+pub(crate) fn update_live_hud_fields(
     data_dir: &Path,
-    state: &str,
-    active_tool: Option<&str>,
-    status_line: &str,
+    state: Option<&str>,
+    active_tool: Option<Option<&str>>,
+    status_line: Option<&str>,
     memories_consolidated: Option<u64>,
+    memories_pending: Option<u64>,
+    plan_status: Option<&str>,
 ) {
     // Isolated file so Bionic MCP calls NEVER contend with LM Studio's live-hud.json
     let hud_path = data_dir.join("live-hud-bionic.json");
@@ -46,19 +48,35 @@ fn update_live_hud(
     let now_ms = Utc::now().timestamp_millis();
     obj.insert("version".into(), json!(1));
     obj.insert("updatedAtMs".into(), json!(now_ms));
-    obj.insert("state".into(), json!(state));
     obj.insert("engine".into(), json!("rust"));
-    obj.insert("statusLine".into(), json!(status_line));
-    match active_tool {
-        Some(t) => {
-            obj.insert("activeTool".into(), json!(t));
-        }
-        None => {
-            obj.remove("activeTool");
+    if let Some(st) = state {
+        obj.insert("state".into(), json!(st));
+    } else if !obj.contains_key("state") {
+        obj.insert("state".into(), json!("idle"));
+    }
+    if let Some(line) = status_line {
+        obj.insert("statusLine".into(), json!(line));
+    } else if !obj.contains_key("statusLine") {
+        obj.insert("statusLine".into(), json!("Bionic · Ready"));
+    }
+    if let Some(tool_opt) = active_tool {
+        match tool_opt {
+            Some(t) => {
+                obj.insert("activeTool".into(), json!(t));
+            }
+            None => {
+                obj.remove("activeTool");
+            }
         }
     }
     if let Some(m) = memories_consolidated {
         obj.insert("memoriesConsolidated".into(), json!(m));
+    }
+    if let Some(p) = memories_pending {
+        obj.insert("memoriesPending".into(), json!(p));
+    }
+    if let Some(ps) = plan_status {
+        obj.insert("planStatus".into(), json!(ps));
     }
 
     if std::fs::create_dir_all(data_dir).is_ok()
@@ -75,8 +93,158 @@ fn update_live_hud(
     }
 }
 
-fn is_memory_tool(name: &str) -> bool {
-    matches!(name, "sh_memory_recall" | "sh_memory_record" | "sh_memory_list")
+fn update_live_hud(
+    data_dir: &Path,
+    state: &str,
+    active_tool: Option<&str>,
+    status_line: &str,
+    memories_consolidated: Option<u64>,
+    memories_pending: Option<u64>,
+    plan_status: Option<&str>,
+) {
+    update_live_hud_fields(
+        data_dir,
+        Some(state),
+        Some(active_tool),
+        Some(status_line),
+        memories_consolidated,
+        memories_pending,
+        plan_status,
+    );
+}
+
+fn is_companion_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "sh_memory_recall"
+            | "sh_memory_record"
+            | "sh_memory_list"
+            | "sh_memory_sleep"
+            | "sh_plan_save"
+    )
+}
+
+fn sanitize_slug(raw: &str, max_len: usize) -> String {
+    let mut out = String::new();
+    let mut prev_dash = false;
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !prev_dash && !out.is_empty() {
+            out.push('-');
+            prev_dash = true;
+        }
+        if out.len() >= max_len {
+            break;
+        }
+    }
+    let trimmed = out.trim_matches('-').to_string();
+    if trimmed.is_empty() {
+        "plan".to_string()
+    } else {
+        trimmed
+    }
+}
+
+fn sanitize_scope(raw: Option<&str>) -> String {
+    let s = raw.unwrap_or("").trim();
+    if s.is_empty() || s == "default" {
+        return "default".to_string();
+    }
+    let clean: String = s
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(40)
+        .collect();
+    if clean.is_empty() {
+        "default".to_string()
+    } else {
+        clean
+    }
+}
+
+fn save_plan_to_disk(data_dir: &Path, args: &Value) -> Result<(Value, String)> {
+    let title = opt_str(args, "title")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("missing required parameter: title"))?;
+    let content = opt_str(args, "content")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("missing required parameter: content"))?;
+
+    let raw_status = opt_str(args, "status").unwrap_or_else(|| "draft".to_string());
+    let status = match raw_status.trim().to_ascii_lowercase().as_str() {
+        "approved" => "approved",
+        "saved" => "saved",
+        _ => "draft",
+    }
+    .to_string();
+
+    let scope = sanitize_scope(opt_str(args, "scope_id").as_deref());
+    let plans_dir = if scope == "default" {
+        data_dir.join("plans")
+    } else {
+        data_dir.join("scopes").join(&scope).join("plans")
+    };
+    std::fs::create_dir_all(&plans_dir)?;
+
+    let now = Utc::now();
+    let slug = sanitize_slug(&title, 48);
+    let stem = format!("plan-{}-{slug}", now.timestamp());
+    let file_name = format!("{stem}.md");
+    let file_path = plans_dir.join(&file_name);
+
+    let full_markdown = if content.starts_with("# ") {
+        format!("{content}\n")
+    } else {
+        format!("# {title}\n\n{content}\n")
+    };
+
+    let tmp_md = plans_dir.join(format!(".tmp-{}-{stem}.md", std::process::id()));
+    std::fs::write(&tmp_md, &full_markdown)?;
+    std::fs::rename(&tmp_md, &file_path)?;
+
+    let meta = json!({
+        "id": stem,
+        "goal": title,
+        "status": status,
+        "createdAt": now.to_rfc3339(),
+        "filePath": file_path.display().to_string(),
+    });
+    let meta_path = plans_dir.join("active-plan.json");
+    let tmp_meta = plans_dir.join(format!(".tmp-{}-active-plan.json", std::process::id()));
+    std::fs::write(&tmp_meta, serde_json::to_string_pretty(&meta)?)?;
+    std::fs::rename(&tmp_meta, &meta_path)?;
+
+    let mut mirrored_path: Option<String> = None;
+    if let Some(ws_raw) = opt_str(args, "workspace_root") {
+        let ws = Path::new(ws_raw.trim());
+        if ws.is_dir() {
+            let mirror_dir = ws.join(".silicon").join("plans");
+            if std::fs::create_dir_all(&mirror_dir).is_ok() {
+                let target = mirror_dir.join(&file_name);
+                let tmp_mirror = mirror_dir.join(format!(".tmp-{}-{stem}.md", std::process::id()));
+                if std::fs::write(&tmp_mirror, &full_markdown).is_ok()
+                    && std::fs::rename(&tmp_mirror, &target).is_ok()
+                {
+                    mirrored_path = Some(target.display().to_string());
+                }
+            }
+        }
+    }
+
+    let result = json!({
+        "saved": true,
+        "id": stem,
+        "title": title,
+        "status": status,
+        "scopeId": scope,
+        "filePath": file_path.display().to_string(),
+        "mirroredPath": mirrored_path,
+    });
+    Ok((result, status))
 }
 
 pub(crate) fn list_mcp_tools(memory_only: bool) -> Value {
@@ -121,6 +289,48 @@ pub(crate) fn list_mcp_tools(memory_only: bool) -> Value {
                     "workspace_root": { "type": "string" },
                     "limit": { "type": "integer", "minimum": 1, "maximum": 50 }
                 }
+            }
+        }),
+        json!({
+            "name": "sh_memory_sleep",
+            "description": "Consolidate pending Bionic episodes into durable shared memories (action='pending' to read unconsolidated turns, then action='commit' to persist distilled fact/decision/dead_end items).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["pending", "commit"] },
+                    "scope_id": { "type": "string", "description": "Optional scope ID (default: bionic)" },
+                    "workspace_root": { "type": "string" },
+                    "episode_ids": { "type": "array", "items": { "type": "integer" } },
+                    "items": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "kind": { "type": "string", "enum": ["fact", "decision", "dead_end"] },
+                                "content": { "type": "string" },
+                                "file_path": { "type": "string" }
+                            },
+                            "required": ["kind", "content"]
+                        }
+                    },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 32 }
+                },
+                "required": ["action"]
+            }
+        }),
+        json!({
+            "name": "sh_plan_save",
+            "description": "Save a Markdown implementation plan into ~/.silicon-harness/plans/ (and mirror to <workspace_root>/.silicon/plans/) so it appears immediately in Colo's Plans tab.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "title": { "type": "string", "description": "Short plan title" },
+                    "content": { "type": "string", "description": "Full Markdown plan body" },
+                    "status": { "type": "string", "enum": ["draft", "approved", "saved"] },
+                    "scope_id": { "type": "string" },
+                    "workspace_root": { "type": "string" }
+                },
+                "required": ["title", "content"]
             }
         }),
     ];
@@ -221,7 +431,25 @@ fn opt_bool(args: &Value, key: &str) -> bool {
     args.get(key).and_then(|v| v.as_bool()).unwrap_or(false)
 }
 
-fn dispatch_tool_sync(data_dir: &Path, name: &str, args: &Value) -> Result<(Value, Option<u64>)> {
+struct HudDelta {
+    memories_consolidated: Option<u64>,
+    memories_pending: Option<u64>,
+    plan_status: Option<String>,
+}
+
+fn dispatch_tool_sync(data_dir: &Path, name: &str, args: &Value) -> Result<(Value, HudDelta)> {
+    if name == "sh_plan_save" {
+        let (val, status) = save_plan_to_disk(data_dir, args)?;
+        return Ok((
+            val,
+            HudDelta {
+                memories_consolidated: None,
+                memories_pending: None,
+                plan_status: Some(status),
+            },
+        ));
+    }
+
     let req = match name {
         "sh_memory_recall" => HarnessRpcRequest::MemoryRecall {
             scope_id: opt_str(args, "scope_id"),
@@ -255,6 +483,35 @@ fn dispatch_tool_sync(data_dir: &Path, name: &str, args: &Value) -> Result<(Valu
             workspace_root: opt_str(args, "workspace_root"),
             limit: opt_usize(args, "limit"),
         },
+        "sh_memory_sleep" => {
+            let action = opt_str(args, "action")
+                .unwrap_or_else(|| "pending".to_string())
+                .to_ascii_lowercase();
+            let scope = opt_str(args, "scope_id").or_else(|| Some("bionic".to_string()));
+            if action == "commit" {
+                let episode_ids: Vec<i64> = args
+                    .get("episode_ids")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| arr.iter().filter_map(|x| x.as_i64()).collect())
+                    .unwrap_or_default();
+                let items: Vec<ExtractedMemoryInput> = args
+                    .get("items")
+                    .and_then(|v| serde_json::from_value(v.clone()).ok())
+                    .unwrap_or_default();
+                HarnessRpcRequest::MemoryCommitSleep {
+                    scope_id: scope,
+                    workspace_root: opt_str(args, "workspace_root"),
+                    episode_ids,
+                    items,
+                }
+            } else {
+                HarnessRpcRequest::MemoryPending {
+                    scope_id: scope,
+                    limit: opt_usize(args, "limit"),
+                    max_chars: Some(10_000),
+                }
+            }
+        }
         "sh_exec" => {
             let command = opt_str(args, "command")
                 .filter(|s| !s.trim().is_empty())
@@ -316,7 +573,25 @@ fn dispatch_tool_sync(data_dir: &Path, name: &str, args: &Value) -> Result<(Valu
 
     let val = execute_sync_rpc(data_dir, req)?;
     let mem_total = val.get("totalActiveMemories").and_then(|v| v.as_u64());
-    Ok((val, mem_total))
+    let mem_pending = val
+        .get("pendingTotal")
+        .or_else(|| val.get("pendingEpisodes"))
+        .and_then(|v| v.as_u64())
+        .or_else(|| {
+            if name == "sh_memory_sleep" && val.get("consolidatedEpisodes").is_some() {
+                Some(0)
+            } else {
+                None
+            }
+        });
+    Ok((
+        val,
+        HudDelta {
+            memories_consolidated: mem_total,
+            memories_pending: mem_pending,
+            plan_status: None,
+        },
+    ))
 }
 
 pub(crate) async fn handle_mcp_message(
@@ -363,7 +638,7 @@ pub(crate) async fn handle_mcp_message(
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .to_string();
-            if memory_only && !is_memory_tool(&tool_name) {
+            if memory_only && !is_companion_tool(&tool_name) {
                 return Some(json!({
                     "jsonrpc": "2.0",
                     "id": req_id,
@@ -389,6 +664,8 @@ pub(crate) async fn handle_mcp_message(
                 Some(&tool_name),
                 &format!("Bionic · {tool_name}"),
                 None,
+                None,
+                None,
             );
 
             let dir_owned = data_dir.to_path_buf();
@@ -399,8 +676,16 @@ pub(crate) async fn handle_mcp_message(
             .await;
 
             match res {
-                Ok(Ok((val, mem_total))) => {
-                    update_live_hud(data_dir, "idle", None, "Bionic · Ready", mem_total);
+                Ok(Ok((val, delta))) => {
+                    update_live_hud(
+                        data_dir,
+                        "idle",
+                        None,
+                        "Bionic · Ready",
+                        delta.memories_consolidated,
+                        delta.memories_pending,
+                        delta.plan_status.as_deref(),
+                    );
                     let raw_text = serde_json::to_string_pretty(&val).unwrap_or_default();
                     let capped = cap_tool_output(&raw_text, MAX_TOOL_OUTPUT_CHARS);
                     json!({
@@ -413,7 +698,7 @@ pub(crate) async fn handle_mcp_message(
                     })
                 }
                 Ok(Err(err)) => {
-                    update_live_hud(data_dir, "idle", None, "Bionic · Ready", None);
+                    update_live_hud(data_dir, "idle", None, "Bionic · Ready", None, None, None);
                     json!({
                         "jsonrpc": "2.0",
                         "id": req_id,
@@ -424,7 +709,7 @@ pub(crate) async fn handle_mcp_message(
                     })
                 }
                 Err(join_err) => {
-                    update_live_hud(data_dir, "idle", None, "Bionic · Ready", None);
+                    update_live_hud(data_dir, "idle", None, "Bionic · Ready", None, None, None);
                     json!({
                         "jsonrpc": "2.0",
                         "id": req_id,
@@ -556,7 +841,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 8);
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 10);
 
         let rec = handle_mcp_message(
             &tmp,
@@ -608,7 +893,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn memory_only_exposes_only_three_memory_tools_and_blocks_workspace_tools() {
+    async fn memory_only_exposes_five_companion_tools_and_blocks_workspace_tools() {
         let tmp = std::env::temp_dir().join(format!(
             "silicon-mcp-memonly-test-{}-{}",
             std::process::id(),
@@ -624,11 +909,17 @@ mod tests {
         .await
         .unwrap();
         let tools = list["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 3);
+        assert_eq!(tools.len(), 5);
         let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
         assert_eq!(
             names,
-            vec!["sh_memory_recall", "sh_memory_record", "sh_memory_list"]
+            vec![
+                "sh_memory_recall",
+                "sh_memory_record",
+                "sh_memory_list",
+                "sh_memory_sleep",
+                "sh_plan_save"
+            ]
         );
 
         let blocked = handle_mcp_message(
@@ -650,6 +941,129 @@ mod tests {
                 .unwrap()
                 .contains("--memory-only")
         );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn plan_save_writes_md_meta_and_mirror_safely() {
+        let tmp = std::env::temp_dir().join(format!(
+            "silicon-mcp-plan-test-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let ws = tmp.join("my-project");
+        std::fs::create_dir_all(&ws).unwrap();
+
+        let resp = handle_mcp_message(
+            &tmp,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "sh_plan_save",
+                    "arguments": {
+                        "title": "../../Escape Test Plan",
+                        "content": "## Steps\n1. Build cleanly",
+                        "status": "draft",
+                        "workspace_root": ws.display().to_string()
+                    }
+                }
+            }),
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp["result"]["isError"], false);
+        let parsed: Value =
+            serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        let file_path = parsed["filePath"].as_str().unwrap();
+        let mirrored = parsed["mirroredPath"].as_str().unwrap();
+        assert!(file_path.starts_with(&tmp.join("plans").display().to_string()));
+        assert!(!file_path.contains(".."));
+        assert!(Path::new(file_path).exists());
+        assert!(Path::new(mirrored).exists());
+        assert!(tmp.join("plans/active-plan.json").exists());
+        let hud: Value =
+            serde_json::from_str(&std::fs::read_to_string(tmp.join("live-hud-bionic.json")).unwrap())
+                .unwrap();
+        assert_eq!(hud["planStatus"], "draft");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn memory_sleep_pending_and_commit_roundtrip() {
+        let tmp = std::env::temp_dir().join(format!(
+            "silicon-mcp-sleep-test-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let store = silicon_core::hippocampus::HippocampusStore::open_default(&tmp).unwrap();
+        let rec = store
+            .record_episode(
+                Some("bionic"),
+                None,
+                "Check why release build failed",
+                "Extracted Canvas helpers to avoid Swift type-checker timeout",
+                &[],
+            )
+            .unwrap();
+        let ep_id = rec.episode_id.unwrap();
+
+        let pending = handle_mcp_message(
+            &tmp,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "sh_memory_sleep",
+                    "arguments": { "action": "pending" }
+                }
+            }),
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(pending["result"]["isError"], false);
+        let p_json: Value =
+            serde_json::from_str(pending["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(p_json["pendingTotal"], 1);
+
+        let commit = handle_mcp_message(
+            &tmp,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "sh_memory_sleep",
+                    "arguments": {
+                        "action": "commit",
+                        "episode_ids": [ep_id],
+                        "items": [{
+                            "kind": "decision",
+                            "content": "Extract complex SwiftUI Canvas closures into typed helpers for macOS 15 CI."
+                        }]
+                    }
+                }
+            }),
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(commit["result"]["isError"], false);
+        let c_json: Value =
+            serde_json::from_str(commit["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(c_json["consolidatedEpisodes"], 1);
+        assert_eq!(c_json["insertedMemories"], 1);
+
+        let hud: Value =
+            serde_json::from_str(&std::fs::read_to_string(tmp.join("live-hud-bionic.json")).unwrap())
+                .unwrap();
+        assert_eq!(hud["memoriesConsolidated"], 1);
+        assert_eq!(hud["memoriesPending"], 0);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }
