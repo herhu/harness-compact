@@ -23,7 +23,7 @@ A **pure-Rust, KV-cache-native, Rattle-contract-inspired** local AI agent harnes
 
 - `crates/core` — Rattle-style compile-time budget contracts (`TokenBudget`, `FrozenPrefix`, `BoundedPrompt`), Apple Silicon Zero-Swap Residency Governor, bit-perfect KV normalizer & auditor, live SSE streaming + Pi truncation guard + Hermes schema coercion, `HybridThreeTier` + KV-cached **Summarize-by-Append** + SQLite FTS5 LSM `LineageStore`, Pi-style JSONL Session Tree (`/tree`, `/fork`, `/rewind`), `agentskills.io` `SKILL.md` + `AGENTS.md` progressive disclosure, `FuzzyCascade` editor, immutable 12-pattern Hardline Safety Floor, and LM Studio `.conversation.json` importer/rescuer (`--import-lms`, `/rescue`, `/export`).
 - `crates/mcp-gateway` — Concurrent stdio MCP discoverer, collision-free `{server}__{tool}` namespacing, SQLite FTS5 `Bm25Bridge3` (`mcp_search` / `mcp_describe` / `mcp_call`), and **`PersistentMcpPool`** (keeps stateful servers like `radare2`/`rea` hot across calls).
-- `crates/tui` — Multi-mode `silicon-harness` binary (`v4.2.0`):
+- `crates/tui` — Multi-mode `silicon-harness` binary (`v4.3.0`):
   - **60 FPS `ratatui` TUI** with live word-by-word streaming, `/` autocomplete palette, interactive `[y/a/n]` approval modal, and real-time Silicon KV/RAM/Swap HUD.
   - **`--daemon`** — persistent Tokio `kqueue` NDJSON daemon (`op: "compact"`, parallel tool execution, Hippocampal SQLite FTS5 Sleep Memory) powering the **`hernanhumana/silicon-harness`** LM Studio Desktop plugin.
   - **`--mcp [--memory-only]`** — zero-overhead standard MCP stdio JSON-RPC 2.0 server. Use **`--mcp --memory-only`** with **LM Studio Bionic** (5 zero-overlap companion tools: `sh_memory_recall`, `sh_memory_record`, `sh_memory_list`, `sh_memory_sleep`, `sh_plan_save` — won't duplicate Bionic's built-in shell/file tools!), or plain `--mcp` for bare MCP clients (all 10 tools, 16 KB output cap). Emits telemetry strictly to `~/.silicon-harness/live-hud-bionic.json`.
@@ -39,7 +39,7 @@ A **pure-Rust, KV-cache-native, Rattle-contract-inspired** local AI agent harnes
 
 ## Quick Start
 
-### 1. Build & Verify (39 Tests + Strict Clippy)
+### 1. Build & Verify (42 Tests + Strict Clippy)
 ```bash
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
