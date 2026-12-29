@@ -1,5 +1,7 @@
 # harness-compact (`silicon-harness`)
 
+> **Moved to the unified monorepo:** The Rust engine now lives directly inside **[`herhu/silicon-harness/rust`](https://github.com/herhu/silicon-harness/tree/main/rust)** alongside the LM Studio plugin (`src/`), macOS **Colo** Dynamic Island HUD (`macos/Colo/`), and SHA-256 verified **prebuilt release binaries** (zero Cargo required). Follow development and releases at **[`herhu/silicon-harness`](https://github.com/herhu/silicon-harness)**. This repository is kept for benchmark paper history (`docs/PAPER.md`, `results/scorecard.md`).
+
 A **pure-Rust, KV-cache-native, Rattle-contract-inspired** local AI agent harness, empirical benchmark suite, persistent Tokio daemon (`--daemon`), and **MCP stdio server (`--mcp`)** powering both **LM Studio Desktop** ([`hernanhumana/silicon-harness`](https://github.com/herhu/silicon-harness)) and **LM Studio Bionic** on Apple Silicon.
 
 > **Read the Technical Paper:** [`docs/PAPER.md`](docs/PAPER.md) — *Silicon-Aware Harness Engineering: Empirical KV-Cache Physics, BM25 MCP Tool Deferral, and Zero-Stall Context Compaction on 32 GB Apple Silicon*  
